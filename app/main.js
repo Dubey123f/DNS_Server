@@ -234,9 +234,14 @@ const server = dgram.createSocket("udp4");
 
 server.on("message", (msg, rinfo) => {
   const transactionId = msg.slice(0, 2);
-  const flags = Buffer.from([0x81, 0x80]); // Standard response, no error
-  const qdcount = msg.slice(4, 6); // number of questions
-  const ancount = Buffer.from([0x00, 0x01]); // one answer
+  const flags = Buffer.from([0x81, 0x80]); // standard response
+
+  const qdcount = msg.slice(4, 6);
+  const questions = parseQuestions(msg);
+  const ancountVal = questions.length;
+  const ancount = Buffer.alloc(2);
+  ancount.writeUInt16BE(ancountVal); // correct answer count
+
   const nscount = Buffer.from([0x00, 0x00]);
   const arcount = Buffer.from([0x00, 0x00]);
 
@@ -249,13 +254,10 @@ server.on("message", (msg, rinfo) => {
     arcount,
   ]);
 
-  const questions = parseQuestions(msg);
-  const questionPart = msg.slice(12, msg.length); // Reuse question part directly
-
-  const answers = questions.map((q) => buildAnswer(q.name, "8.8.8.8"));
+  const questionPart = msg.slice(12); // original question section
+  const answers = questions.map((q, i) => buildAnswer(q.name, `192.0.2.${i + 1}`));
 
   const response = Buffer.concat([header, questionPart, ...answers]);
-
   server.send(response, rinfo.port, rinfo.address);
 });
 
@@ -278,7 +280,7 @@ function parseQuestions(msg) {
 }
 
 function parseName(buffer, offset) {
-  let labels = [];
+  const labels = [];
   let jumped = false;
   let originalOffset = offset;
 
@@ -286,7 +288,6 @@ function parseName(buffer, offset) {
     const len = buffer[offset];
 
     if ((len & 0xc0) === 0xc0) {
-      // Pointer (compression)
       const pointer = ((len & 0x3f) << 8) | buffer[offset + 1];
       offset += 2;
       const { name: pointedName } = parseName(buffer, pointer);
@@ -310,27 +311,27 @@ function parseName(buffer, offset) {
 }
 
 function buildAnswer(domain, ip) {
-  const name = Buffer.from([0xc0, 0x0c]); // pointer to domain name at offset 12
+  const name = Buffer.from([0xc0, 0x0c]); // compression pointer to offset 12
   const type = Buffer.alloc(2);
   type.writeUInt16BE(1); // A record
 
   const cls = Buffer.alloc(2);
-  cls.writeUInt16BE(1); // IN class
+  cls.writeUInt16BE(1); // IN
 
   const ttl = Buffer.alloc(4);
-  ttl.writeUInt32BE(60); // TTL 60 seconds
+  ttl.writeUInt32BE(60); // TTL
 
   const rdlength = Buffer.alloc(2);
-  rdlength.writeUInt16BE(4); // IPv4 = 4 bytes
+  rdlength.writeUInt16BE(4); // 4 bytes for IPv4
 
-  const rdata = Buffer.from(ip.split(".").map((part) => parseInt(part, 10)));
+  const rdata = Buffer.from(ip.split('.').map(Number));
 
   return Buffer.concat([name, type, cls, ttl, rdlength, rdata]);
 }
 
 server.on("listening", () => {
   const address = server.address();
-  console.log(`DNS server listening ${address.address}:${address.port}`);
+  console.log(`✅ DNS server listening ${address.address}:${address.port}`);
 });
 
-server.bind(2053); // Required port for Codecrafters test
+server.bind(2053);
