@@ -140,10 +140,11 @@ server.on('message', (msg, rinfo) => {
   const flags = msg.readUInt16BE(2);
   const qdcount = msg.readUInt16BE(4);
 
-  const qr = 1 << 15;
-  const aa = 0; // ✅ Not authoritative
-  const rd = flags & (1 << 8); // copied from request
-  const responseFlags = qr | aa | rd;
+  const qr = 1 << 15; // Response
+const aa = 1 << 10; // Authoritative answer
+const rd = flags & (1 << 8); // Recursion desired
+const opcode = 1 << 11; // Instead of copying from flags
+const responseFlags = qr | opcode | aa | rd;
 
   // Extract question section
   let offset = 12;
