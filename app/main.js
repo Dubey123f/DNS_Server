@@ -181,63 +181,88 @@
 const dgram = require("dgram");
 const server = dgram.createSocket("udp4");
 
-function readDomainName(buffer, offset) {
-  const labels = [];
+// Helper to parse domain names (handles compression if needed)
+function parseDomainName(msg, offset) {
+  let labels = [];
+  let jumped = false;
+  let originalOffset = offset;
+
   while (true) {
-    const len = buffer[offset];
-    if (len === 0) {
-      offset++;
+    const length = msg[offset];
+
+    // Check if the label is a pointer
+    if ((length & 0xc0) === 0xc0) {
+      if (!jumped) originalOffset = offset + 2;
+      const pointer = ((length & 0x3f) << 8) | msg[offset + 1];
+      offset = pointer;
+      jumped = true;
+      continue;
+    }
+
+    if (length === 0) {
+      if (!jumped) originalOffset = offset + 1;
       break;
     }
-    labels.push(buffer.slice(offset + 1, offset + 1 + len).toString());
-    offset += len + 1;
+
+    const label = msg.slice(offset + 1, offset + 1 + length).toString("ascii");
+    labels.push(label);
+    offset += length + 1;
   }
-  return [labels.join("."), offset];
+
+  return { name: labels.join("."), newOffset: originalOffset };
 }
 
+// Main UDP handler
 server.on("message", (msg, rinfo) => {
-  const id = msg.readUInt16BE(0); // Transaction ID
-  const flags = 0x8180; // Standard response, no error, AA = 1
-  const qdcount = msg.readUInt16BE(4);
-  const ancount = 1;
-  const nscount = 0;
-  const arcount = 0;
+  const transactionID = msg.slice(0, 2); // 2 bytes
+  const flags = msg.readUInt16BE(2); // original flags
+  const qdCount = msg.readUInt16BE(4); // number of questions
 
-  // Question section
   let offset = 12;
-  const [domain, nextOffset] = readDomainName(msg, offset);
-  offset = nextOffset;
-  const qtype = msg.readUInt16BE(offset);
-  const qclass = msg.readUInt16BE(offset + 2);
-  offset += 4;
+  const questions = [];
 
-  // Build the response buffer
-  const name = Buffer.from([0xc0, 0x0c]); // pointer to domain name
-  const type = Buffer.alloc(2); type.writeUInt16BE(1); // A
-  const cls = Buffer.alloc(2); cls.writeUInt16BE(1); // IN
-  const ttl = Buffer.alloc(4); ttl.writeUInt32BE(60);
-  const rdlength = Buffer.alloc(2); rdlength.writeUInt16BE(4); // 4 bytes for IPv4
-  const rdata = Buffer.from([8, 8, 8, 8]); // example IP: 8.8.8.8
+  for (let i = 0; i < qdCount; i++) {
+    const { name, newOffset } = parseDomainName(msg, offset);
+    offset = newOffset;
+    const qtype = msg.readUInt16BE(offset);
+    const qclass = msg.readUInt16BE(offset + 2);
+    offset += 4;
 
-  const header = Buffer.alloc(12);
-  header.writeUInt16BE(id, 0);
-  header.writeUInt16BE(flags, 2);
-  header.writeUInt16BE(qdcount, 4);
-  header.writeUInt16BE(ancount, 6);
-  header.writeUInt16BE(nscount, 8);
-  header.writeUInt16BE(arcount, 10);
+    questions.push({ labels: name.split("."), qtype, qclass });
+  }
 
-  const question = msg.slice(12, offset);
-  const answer = Buffer.concat([name, type, cls, ttl, rdlength, rdata]);
+  // Build header
+  const response = Buffer.alloc(12);
 
-  const response = Buffer.concat([header, question, answer]);
+  transactionID.copy(response, 0); // Transaction ID
+  // Set QR = 1 (response), AA = 0, RCODE = 4 (Not implemented)
+  response.writeUInt16BE(0x8004, 2); // 1000 0000 0000 0100
+  response.writeUInt16BE(qdCount, 4); // QDCOUNT
+  response.writeUInt16BE(0, 6); // ANCOUNT
+  response.writeUInt16BE(0, 8); // NSCOUNT
+  response.writeUInt16BE(0, 10); // ARCOUNT
 
-  server.send(response, rinfo.port, rinfo.address);
+  // Add the question section back
+  const questionParts = [];
+  for (const question of questions) {
+    for (const label of question.labels) {
+      const labelBuffer = Buffer.alloc(label.length + 1);
+      labelBuffer.writeUInt8(label.length, 0);
+      labelBuffer.write(label, 1);
+      questionParts.push(labelBuffer);
+    }
+    questionParts.push(Buffer.from([0x00])); // null terminator
+    const qTypeClass = Buffer.alloc(4);
+    qTypeClass.writeUInt16BE(question.qtype, 0);
+    qTypeClass.writeUInt16BE(question.qclass, 2);
+    questionParts.push(qTypeClass);
+  }
+
+  const finalResponse = Buffer.concat([response, ...questionParts]);
+
+  server.send(finalResponse, 0, finalResponse.length, rinfo.port, rinfo.address);
 });
 
-server.on("listening", () => {
-  const address = server.address();
-  console.log(`DNS server listening ${address.address}:${address.port}`);
+server.bind(2053, () => {
+  console.log("DNS server listening on port 2053");
 });
-
-server.bind(2053);
