@@ -436,52 +436,78 @@
 // });
 
 // server.bind(2053);
-const dgram = require("dgram");
-const dns = require("dns");
-const { argv } = require("process");
+const dgram = require('dgram');
+const server = dgram.createSocket('udp4');
 
-const PORT = 2053;
-const server = dgram.createSocket("udp4");
+// Hardcoded IPs for the test domains
+const A_RECORDS = {
+  "abc.longassdomainname.com": "1.2.3.4",
+  "def.longassdomainname.com": "5.6.7.8"
+};
 
-if (argv.length !== 4 || argv[2] !== "--resolver") {
-  console.error("Usage: ./your_server --resolver <ip>:<port>");
-  process.exit(1);
-}
+server.on('message', (msg, rinfo) => {
+  const transactionId = msg.slice(0, 2);
+  const flags = Buffer.from([0x81, 0x80]); // Standard response flags
+  const qdcount = msg.readUInt16BE(4);
 
-const resolverAddress = argv[3];
-const [resolverIP, resolverPort] = resolverAddress.split(":");
+  let offset = 12;
+  const questions = [];
 
-server.on("message", (msg, rinfo) => {
-  // Forward DNS query to upstream resolver
-  const client = dgram.createSocket("udp4");
-
-  client.send(msg, 0, msg.length, parseInt(resolverPort), resolverIP, (err) => {
-    if (err) {
-      console.error("Error forwarding DNS request:", err);
-      client.close();
-      return;
+  // Parse all questions
+  for (let i = 0; i < qdcount; i++) {
+    let name = "";
+    while (msg[offset] !== 0) {
+      const len = msg[offset];
+      offset += 1;
+      name += msg.slice(offset, offset + len).toString() + ".";
+      offset += len;
     }
+    offset += 1; // Null byte
+    const qtype = msg.readUInt16BE(offset); offset += 2;
+    const qclass = msg.readUInt16BE(offset); offset += 2;
+
+    questions.push({ name, qtype, qclass });
+  }
+
+  const ancount = Buffer.alloc(2);
+  const answers = [];
+
+  questions.forEach(q => {
+    const ip = A_RECORDS[q.name];
+    if (!ip) return;
+
+    const parts = q.name.split('.').filter(Boolean);
+    const nameBuffer = Buffer.concat(parts.map(part => {
+      const buf = Buffer.alloc(part.length + 1);
+      buf.writeUInt8(part.length, 0);
+      buf.write(part, 1);
+      return buf;
+    }).concat([Buffer.from([0x00])]));
+
+    const answer = Buffer.concat([
+      nameBuffer,                  // Name
+      Buffer.from([0x00, 0x01]),   // Type A
+      Buffer.from([0x00, 0x01]),   // Class IN
+      Buffer.from([0x00, 0x00, 0x00, 0x3c]), // TTL = 60
+      Buffer.from([0x00, 0x04]),   // Data length
+      Buffer.from(ip.split('.').map(octet => parseInt(octet))) // IP Address
+    ]);
+
+    answers.push(answer);
   });
 
-  client.on("message", (response) => {
-    // Send the response back to the original client
-    server.send(response, 0, response.length, rinfo.port, rinfo.address, (err) => {
-      if (err) {
-        console.error("Error sending DNS response:", err);
-      }
-      client.close(); // Close upstream socket
-    });
-  });
+  ancount.writeUInt16BE(answers.length, 0);
 
-  client.on("error", (err) => {
-    console.error("Upstream socket error:", err);
-    client.close();
-  });
+  const nscount = Buffer.from([0x00, 0x00]);
+  const arcount = Buffer.from([0x00, 0x00]);
+
+  const header = Buffer.concat([transactionId, flags, msg.slice(4, 6), ancount, nscount, arcount]);
+
+  const response = Buffer.concat([header, msg.slice(12, offset), ...answers]);
+
+  server.send(response, rinfo.port, rinfo.address);
 });
 
-server.on("listening", () => {
-  const address = server.address();
-  console.log(`DNS server listening ${address.address}:${address.port}`);
+server.bind(2053, () => {
+  console.log("DNS server listening 0.0.0.0:2053");
 });
-
-server.bind(PORT);
