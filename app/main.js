@@ -85,48 +85,87 @@
 
 // server.bind(2053);
 
+// const dgram = require('dgram');
+// const server = dgram.createSocket('udp4');
+
+// const PORT = 2053;
+// const HOST = '0.0.0.0';
+
+// server.on('message', (msg, rinfo) => {
+//   const transactionId = msg.slice(0, 2); // should be \x04\xd2 (1234)
+
+//   const flags = Buffer.from([0x81, 0x80]); // QR=1 (response), OpCode=0, AA=1, TC=0, RD=1, RA=1
+//   const qdcount = msg.slice(4, 6); // keep the same
+//   const ancount = Buffer.from([0x00, 0x01]); // 1 answer
+//   const nscount = Buffer.from([0x00, 0x00]);
+//   const arcount = Buffer.from([0x00, 0x00]);
+
+//   const header = Buffer.concat([transactionId, flags, qdcount, ancount, nscount, arcount]);
+
+//   // Extract question
+//   let offset = 12;
+//   while (msg[offset] !== 0x00) offset++; // scan to end of domain
+//   const questionEnd = offset + 5; // skip null byte + QTYPE (2) + QCLASS (2)
+//   const question = msg.slice(12, questionEnd + 1);
+
+//   // Answer section
+//   const name = Buffer.from([0x0c, ...Buffer.from('codecrafters'), 0x02, ...Buffer.from('io'), 0x00]); // label encoded
+//   const type = Buffer.from([0x00, 0x01]); // A record
+//   const recordClass = Buffer.from([0x00, 0x01]); // IN
+//   const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // TTL = 60
+//   const rdlength = Buffer.from([0x00, 0x04]); // length of RDATA
+//   const rdata = Buffer.from([8, 8, 8, 8]); // 8.8.8.8
+
+//   const answer = Buffer.concat([name, type, recordClass, ttl, rdlength, rdata]);
+
+//   const response = Buffer.concat([header, question, answer]);
+
+//   server.send(response, rinfo.port, rinfo.address, () => {
+//     console.log(`Responded to ${rinfo.address}:${rinfo.port}`);
+//   });
+// });
+
+// server.on('listening', () => {
+//   console.log(`DNS Server running at ${HOST}:${PORT}`);
+// });
+
+// server.bind(PORT, HOST);
+
+
 const dgram = require('dgram');
 const server = dgram.createSocket('udp4');
 
-const PORT = 2053;
-const HOST = '0.0.0.0';
-
 server.on('message', (msg, rinfo) => {
-  const transactionId = msg.slice(0, 2); // should be \x04\xd2 (1234)
+  // DNS header is 12 bytes
+  const id = msg.readUInt16BE(0);
+  const flags = msg.readUInt16BE(2);
+  const qdcount = msg.readUInt16BE(4);
+  const opcode = (flags >> 11) & 0x0F;
+  const rd = (flags >> 8) & 0x01;
 
-  const flags = Buffer.from([0x81, 0x80]); // QR=1 (response), OpCode=0, AA=1, TC=0, RD=1, RA=1
-  const qdcount = msg.slice(4, 6); // keep the same
-  const ancount = Buffer.from([0x00, 0x01]); // 1 answer
-  const nscount = Buffer.from([0x00, 0x00]);
-  const arcount = Buffer.from([0x00, 0x00]);
+  // Start building the response
+  const response = Buffer.alloc(msg.length); // You can adjust this if needed
+  msg.copy(response); // Copy original request (we’ll overwrite the header)
 
-  const header = Buffer.concat([transactionId, flags, qdcount, ancount, nscount, arcount]);
+  // Build response flags
+  const qr = 1 << 15;                  // response
+  const aa = 0 << 10;                  // not authoritative
+  const tc = 0 << 9;                   // not truncated
+  const ra = 0 << 7;                   // recursion not available
+  const z = 0 << 4;                    // reserved
+  const rcode = opcode === 0 ? 0 : 4;  // 0 = no error, 4 = not implemented
+  const responseFlags = qr | (opcode << 11) | (aa) | (tc) | (rd << 8) | ra | z | rcode;
 
-  // Extract question
-  let offset = 12;
-  while (msg[offset] !== 0x00) offset++; // scan to end of domain
-  const questionEnd = offset + 5; // skip null byte + QTYPE (2) + QCLASS (2)
-  const question = msg.slice(12, questionEnd + 1);
+  // Write header
+  response.writeUInt16BE(id, 0);           // ID
+  response.writeUInt16BE(responseFlags, 2); // FLAGS
+  response.writeUInt16BE(qdcount, 4);      // QDCOUNT (copy)
+  response.writeUInt16BE(0, 6);            // ANCOUNT
+  response.writeUInt16BE(0, 8);            // NSCOUNT
+  response.writeUInt16BE(0, 10);           // ARCOUNT
 
-  // Answer section
-  const name = Buffer.from([0x0c, ...Buffer.from('codecrafters'), 0x02, ...Buffer.from('io'), 0x00]); // label encoded
-  const type = Buffer.from([0x00, 0x01]); // A record
-  const recordClass = Buffer.from([0x00, 0x01]); // IN
-  const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // TTL = 60
-  const rdlength = Buffer.from([0x00, 0x04]); // length of RDATA
-  const rdata = Buffer.from([8, 8, 8, 8]); // 8.8.8.8
-
-  const answer = Buffer.concat([name, type, recordClass, ttl, rdlength, rdata]);
-
-  const response = Buffer.concat([header, question, answer]);
-
-  server.send(response, rinfo.port, rinfo.address, () => {
-    console.log(`Responded to ${rinfo.address}:${rinfo.port}`);
-  });
+  // Send back
+  server.send(response, 0, response.length, rinfo.port, rinfo.address);
 });
 
-server.on('listening', () => {
-  console.log(`DNS Server running at ${HOST}:${PORT}`);
-});
-
-server.bind(PORT, HOST);
+server.bind(2053);
