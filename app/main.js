@@ -581,146 +581,270 @@
 
 
 const dgram = require("dgram");
+const { argv } = require("process");
 
-const server = dgram.createSocket("udp4");
-const PORT = 2053;
-const HOST = "0.0.0.0";
-
-// Map of hardcoded domain responses
-const records = {
-  "abc.longassdomainname.com": { type: "A", value: "1.2.3.4" },
-  "def.longassdomainname.com": { type: "A", value: "5.6.7.8" },
-  "example-cname.com": { type: "CNAME", value: "example.com" },
-  "example.com": { type: "A", value: "192.168.0.1" },
-};
-
-// Helper to parse domain name from buffer
-function parseDomainName(buffer, offset) {
-  const labels = [];
-  let length = 0;
-
-  while (buffer[offset] !== 0x00) {
-    const labelLength = buffer[offset];
-    offset += 1;
-    length += 1;
-
-    const label = buffer.toString("ascii", offset, offset + labelLength);
-    labels.push(label);
-    offset += labelLength;
-    length += labelLength;
-  }
-
-  return {
-    name: labels.join("."),
-    totalLength: length + 1, // +1 for null byte
-  };
+if (argv.length !== 4 || argv[2] !== "--resolver") {
+  console.error("Usage: node main.js --resolver <ip:port>");
+  process.exit(1);
 }
 
-// Helper to encode domain name to DNS format
-function encodeDomain(domain) {
-  const parts = domain.split(".");
-  const buffers = parts.map(part => {
-    const len = Buffer.alloc(1);
-    len.writeUInt8(part.length);
-    return Buffer.concat([len, Buffer.from(part)]);
+const [resolverIP, resolverPort] = argv[3].split(":");
+const RESOLVER_PORT = parseInt(resolverPort);
+const RESOLVER_IP = resolverIP;
+
+const udpSocket = dgram.createSocket("udp4");
+const forwarderSocket = dgram.createSocket("udp4");
+
+udpSocket.bind(2053, "127.0.0.1");
+
+function parseDomainName(buffer, initialOffset) {
+    const labels = [];
+    let currentReadOffsetForLabels = initialOffset;
+    let bytesConsumedInStream = 0;
+    const visitedPointersForLabelGathering = new Set();
+
+    // Phase 1: Determine bytesConsumedInStream (length of the name field in THIS part of the packet)
+    let tempOffsetForLengthCalc = initialOffset;
+    while (true) {
+        if (tempOffsetForLengthCalc >= buffer.length) {
+            throw new Error("Buffer overflow while calculating domain name length.");
+        }
+        const lenOrPtrMarker = buffer.readUInt8(tempOffsetForLengthCalc);
+
+        if ((lenOrPtrMarker & 0xC0) === 0xC0) { // Pointer
+            bytesConsumedInStream += 2; // Add 2 for the pointer
+            break; // A pointer terminates this name field's contiguous representation
+        } else if (lenOrPtrMarker === 0) { // End of name
+            bytesConsumedInStream += 1; // Add 1 for the null terminator
+            break;
+        } else { // A label segment
+            if (lenOrPtrMarker > 63) throw new Error(`Label too long: ${lenOrPtrMarker}`);
+            bytesConsumedInStream += (1 + lenOrPtrMarker); // Add 1 for length byte + length of label
+            tempOffsetForLengthCalc += (1 + lenOrPtrMarker); // Advance to the next segment
+        }
+    }
+
+    // Phase 2: Gather all labels, following pointers correctly for the full name string.
+    currentReadOffsetForLabels = initialOffset; // Reset for label gathering pass
+    while (true) {
+        if (currentReadOffsetForLabels >= buffer.length) {
+            throw new Error("Buffer overflow while gathering labels for domain name.");
+        }
+        const lenOrPtrMarker = buffer.readUInt8(currentReadOffsetForLabels);
+
+        if ((lenOrPtrMarker & 0xC0) === 0xC0) { // Pointer
+            if (visitedPointersForLabelGathering.has(currentReadOffsetForLabels)) {
+                throw new Error("Circular pointer detected while parsing domain name labels.");
+            }
+            visitedPointersForLabelGathering.add(currentReadOffsetForLabels);
+
+            if (currentReadOffsetForLabels + 1 >= buffer.length) {
+                 throw new Error("Buffer overflow reading pointer offset.");
+            }
+            const pointer = ((lenOrPtrMarker & 0x3F) << 8) | buffer.readUInt8(currentReadOffsetForLabels + 1);
+            currentReadOffsetForLabels = pointer; // Jump
+            continue; 
+        } else if (lenOrPtrMarker === 0) { // End of labels
+            break;
+        } else { // A label
+            if (lenOrPtrMarker > 63) throw new Error(`Label too long during label gathering: ${lenOrPtrMarker}`);
+            currentReadOffsetForLabels += 1; 
+            if (currentReadOffsetForLabels + lenOrPtrMarker > buffer.length) {
+                throw new Error("Buffer overflow reading label content.");
+            }
+            labels.push(buffer.slice(currentReadOffsetForLabels, currentReadOffsetForLabels + lenOrPtrMarker).toString());
+            currentReadOffsetForLabels += lenOrPtrMarker; 
+        }
+    }
+    
+    return {
+        name: labels.join('.'),
+        buffer: buildLabelSequence(labels),
+        length: bytesConsumedInStream,
+    };
+}
+
+function buildLabelSequence(labelsArray) {
+  const parts = labelsArray.map(label => {
+    const len = Buffer.byteLength(label);
+    const buf = Buffer.alloc(len + 1);
+    buf.writeUInt8(len, 0);
+    buf.write(label, 1);
+    return buf;
   });
-  return Buffer.concat([...buffers, Buffer.from([0x00])]);
+  return Buffer.concat([...parts, Buffer.from([0])]);
 }
 
-// Helper to create name pointer
-function namePointer(offset) {
-  return Buffer.from([0xc0, offset]); // 0xc0 is the pointer marker
-}
+udpSocket.on("message", async (buf, rinfo) => {
+  try {
+    const requestId = buf.readUInt16BE(0);
+    const flags = buf.readUInt16BE(2);
+    const qdcount = buf.readUInt16BE(4);
 
-server.on("message", (msg, rinfo) => {
-  const transactionId = msg.slice(0, 2);
-  const flags = Buffer.from([0x81, 0x80]); // Standard response
-  const qdcount = msg.readUInt16BE(4);
-  const nscount = Buffer.from([0x00, 0x00]);
-  const arcount = Buffer.from([0x00, 0x00]);
+    const QR = (flags >> 15) & 0x1;
+    const OPCODE = (flags >> 11) & 0xF;
+    const RD = (flags >> 8) & 0x1;
 
-  let offset = 12;
-  const questions = [];
-  const questionBuffers = [];
-
-  for (let i = 0; i < qdcount; i++) {
-    const { name, totalLength } = parseDomainName(msg, offset);
-    const qtype = msg.readUInt16BE(offset + totalLength);
-    const qclass = msg.readUInt16BE(offset + totalLength + 2);
-
-    const questionLength = totalLength + 4;
-    const questionBuffer = msg.slice(offset, offset + questionLength);
-    questionBuffers.push(questionBuffer);
-
-    questions.push({ name, qtype, qclass });
-    offset += questionLength;
-  }
-
-  const answers = [];
-
-  for (let i = 0; i < questions.length; i++) {
-    let { name } = questions[i];
-    let record = records[name];
-
-    if (!record) continue;
-
-    if (record.type === "CNAME") {
-      // Add CNAME record
-      const cnameTarget = record.value;
-      const cnameEncoded = encodeDomain(cnameTarget);
-
-      const cnameAnswer = Buffer.concat([
-        namePointer(12),             // Use pointer to original question
-        Buffer.from([0x00, 0x05]),   // Type: CNAME
-        Buffer.from([0x00, 0x01]),   // Class: IN
-        Buffer.from([0x00, 0x00, 0x00, 0x3c]), // TTL
-        Buffer.from([0x00, cnameEncoded.length]), // RDLENGTH
-        cnameEncoded
-      ]);
-      answers.push(cnameAnswer);
-
-      // Look up A record for CNAME target
-      record = records[cnameTarget];
-      name = cnameTarget;
+    if (QR !== 0) { // Not a query packet
+        console.log("Received a non-query packet, ignoring.");
+        return;
     }
 
-    if (record && record.type === "A") {
-      const ip = record.value;
-      const ipBytes = Buffer.from(ip.split(".").map(Number));
+    // Parse the question section to determine its actual length and to gather question details
+    // This is needed for echoing the question section and for standard query processing.
+    let questionsParseOffset = 12; // Start of question section in buf
+    const parsedQuestions = []; // Used only if OPCODE is 0
 
-      const aAnswer = Buffer.concat([
-        encodeDomain(name),          // Use full domain (not pointer)
-        Buffer.from([0x00, 0x01]),   // Type: A
-        Buffer.from([0x00, 0x01]),   // Class: IN
-        Buffer.from([0x00, 0x00, 0x00, 0x3c]), // TTL
-        Buffer.from([0x00, 0x04]),   // RDLENGTH
-        ipBytes
-      ]);
-
-      answers.push(aAnswer);
+    for (let i = 0; i < qdcount; i++) {
+      if (questionsParseOffset >= buf.length) {
+        // This case means qdcount is too high for the buffer length, likely a malformed packet.
+        // Sending FORMERR (RCODE=1) would be appropriate, but for this stage, we'll stick to NOTIMP or forwarding.
+        throw new Error("Buffer overflow parsing questions based on QDCOUNT.");
+      }
+      const { name, buffer: nameBuffer, length: nameLength } = parseDomainName(buf, questionsParseOffset);
+      questionsParseOffset += nameLength;
+      if (questionsParseOffset + 4 > buf.length) { // Need 4 more bytes for QTYPE, QCLASS
+          throw new Error("Buffer overflow reading QTYPE/QCLASS.");
+      }
+      const qtype = buf.readUInt16BE(questionsParseOffset); 
+      const qclass = buf.readUInt16BE(questionsParseOffset + 2);
+      
+      if (OPCODE === 0) { // Only store for forwarding if it's a standard query
+          parsedQuestions.push({ name, qtype, qclass, nameBuffer });
+      }
+      questionsParseOffset += 4; // Advance past QTYPE and QCLASS
     }
+    // questionsParseOffset now marks the end of the question section in the input buffer `buf`.
+    const originalQuestionSectionBuffer = buf.slice(12, questionsParseOffset);
+
+
+    if (OPCODE !== 0) { // Handle non-standard Opcodes (e.g., IQUERY, UPDATE, etc.)
+      const responseHeader = Buffer.alloc(12);
+      responseHeader.writeUInt16BE(requestId, 0); // Echo request ID
+
+      let responseFlags = 0x8000;       // QR = 1 (response)
+      responseFlags |= (OPCODE << 11);  // Echo original OPCODE
+      if (RD) responseFlags |= (1 << 8); // Echo RD bit
+      responseFlags |= (1 << 7);        // RA = 1 (Recursion Available)
+      responseFlags |= 4;               // RCODE = 4 (Not Implemented)
+      responseHeader.writeUInt16BE(responseFlags, 2);
+
+      responseHeader.writeUInt16BE(qdcount, 4); // Echo original QDCOUNT
+      responseHeader.writeUInt16BE(0, 6);       // ANCOUNT = 0
+      responseHeader.writeUInt16BE(0, 8);       // NSCOUNT = 0
+      responseHeader.writeUInt16BE(0, 10);      // ARCOUNT = 0
+      
+      const errorResponse = Buffer.concat([responseHeader, originalQuestionSectionBuffer]);
+      udpSocket.send(errorResponse, rinfo.port, rinfo.address);
+      return; // Processing finished for non-standard OPCODE
+    }
+
+    // --- Standard Query (OPCODE === 0) processing continues below ---
+    // `parsedQuestions` array is populated.
+    // `originalQuestionSectionBuffer` is ready.
+
+    const collectedAnswersBuffers = [];
+
+    for (const q of parsedQuestions) {
+      const forwardRequestId = Math.floor(Math.random() * 65536);
+      const forwardHeader = Buffer.alloc(12);
+      forwardHeader.writeUInt16BE(forwardRequestId, 0);
+      forwardHeader.writeUInt16BE(0x0100, 2); // Standard query flags (QR=0, OPCODE=0, RD=1)
+      forwardHeader.writeUInt16BE(1, 4);       // QDCOUNT = 1
+      forwardHeader.writeUInt16BE(0, 6);       // ANCOUNT = 0
+      forwardHeader.writeUInt16BE(0, 8);       // NSCOUNT = 0
+      forwardHeader.writeUInt16BE(0, 10);      // ARCOUNT = 0
+
+      const questionSectionForForward = Buffer.alloc(q.nameBuffer.length + 4);
+      q.nameBuffer.copy(questionSectionForForward, 0);
+      questionSectionForForward.writeUInt16BE(q.qtype, q.nameBuffer.length);
+      questionSectionForForward.writeUInt16BE(q.qclass, q.nameBuffer.length + 2);
+
+      const packetToForward = Buffer.concat([forwardHeader, questionSectionForForward]);
+
+      try {
+        const resolverResponse = await new Promise((resolve, reject) => {
+          let timeoutId = null;
+          const onResolverMessage = (msg) => {
+            if (msg.readUInt16BE(0) === forwardRequestId) {
+                if(timeoutId) clearTimeout(timeoutId);
+                forwarderSocket.off("message", onResolverMessage);
+                resolve(msg);
+            }
+          };
+          timeoutId = setTimeout(() => {
+            forwarderSocket.off("message", onResolverMessage);
+            reject(new Error(`Timeout waiting for resolver response for ${q.name}`));
+          }, 2000);
+
+          forwarderSocket.on("message", onResolverMessage);
+          forwarderSocket.send(packetToForward, RESOLVER_PORT, RESOLVER_IP, (err) => {
+            if (err) {
+              if(timeoutId) clearTimeout(timeoutId);
+              forwarderSocket.off("message", onResolverMessage);
+              reject(new Error(`Failed to send query to resolver: ${err.message}`));
+            }
+          });
+        });
+
+        const resolverAnCount = resolverResponse.readUInt16BE(6);
+        let resolverResponseOffset = 12; 
+
+        const { length: resolverQuestionNameLength } = parseDomainName(resolverResponse, resolverResponseOffset);
+        resolverResponseOffset += resolverQuestionNameLength + 4; 
+
+        for (let j = 0; j < resolverAnCount; j++) {
+          if (resolverResponseOffset >= resolverResponse.length) throw new Error("Buffer overflow parsing answers from resolver.");
+          const answerNameInfo = parseDomainName(resolverResponse, resolverResponseOffset);
+          let currentAnswerLength = answerNameInfo.length;
+          currentAnswerLength += 10; // TYPE (2) + CLASS (2) + TTL (4) + RDLENGTH (2)
+          if (resolverResponseOffset + currentAnswerLength > resolverResponse.length) {
+              throw new Error("Buffer overflow reading answer header fields from resolver.");
+          }
+          const rdLength = resolverResponse.readUInt16BE(resolverResponseOffset + answerNameInfo.length + 8); // Offset for RDLENGTH
+          currentAnswerLength += rdLength;
+          
+          collectedAnswersBuffers.push(resolverResponse.slice(resolverResponseOffset, resolverResponseOffset + currentAnswerLength));
+          resolverResponseOffset += currentAnswerLength;
+        }
+      } catch (forwardError) {
+        console.error(`Error forwarding query for ${q.name} or processing its response: ${forwardError.message}`);
+      }
+    }
+
+    const responseHeader = Buffer.alloc(12);
+    responseHeader.writeUInt16BE(requestId, 0); 
+
+    let responseFlags = 0x8000;      // QR = 1 (response)
+                                     // OPCODE is 0, so (OPCODE << 11) is 0.
+    if (RD) responseFlags |= (1 << 8); // Copy RD from request
+    responseFlags |= (1 << 7);         // RA = 1 (Recursion Available)
+                                     // RCODE = 0 (No Error) is implicit.
+    responseHeader.writeUInt16BE(responseFlags, 2);
+    responseHeader.writeUInt16BE(qdcount, 4); 
+    responseHeader.writeUInt16BE(collectedAnswersBuffers.length, 6); 
+    responseHeader.writeUInt16BE(0, 8);  
+    responseHeader.writeUInt16BE(0, 10); 
+
+    const finalResponse = Buffer.concat([responseHeader, originalQuestionSectionBuffer, ...collectedAnswersBuffers]);
+    udpSocket.send(finalResponse, rinfo.port, rinfo.address);
+
+  } catch (err) {
+    console.error(`Main processing error: ${err.message}\n${err.stack}`);
   }
-
-  const ancount = Buffer.alloc(2);
-  ancount.writeUInt16BE(answers.length);
-
-  const header = Buffer.concat([
-    transactionId,
-    flags,
-    msg.slice(4, 6), // qdcount
-    ancount,
-    nscount,
-    arcount,
-  ]);
-
-  const questionSection = Buffer.concat(questionBuffers);
-  const response = Buffer.concat([header, questionSection, ...answers]);
-
-  server.send(response, rinfo.port, rinfo.address);
 });
 
-server.on("listening", () => {
-  console.log(`[your_program] DNS forwarding server listening on port ${PORT}`);
+udpSocket.on("listening", () => {
+  const addr = udpSocket.address();
+  console.log(`DNS forwarder listening on ${addr.address}:${addr.port}`);
 });
 
-server.bind(PORT, HOST);
+udpSocket.on("error", (err) => {
+  console.error(`UDP socket error:\n${err.stack}`);
+  udpSocket.close();
+});
+
+forwarderSocket.on("error", (err) => {
+  console.error(`Forwarder UDP socket error:\n${err.stack}`);
+  forwarderSocket.close();
+});
