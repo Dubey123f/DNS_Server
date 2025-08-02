@@ -437,55 +437,95 @@
 
 // server.bind(2053);
 
-
 const dgram = require('dgram');
+const process = require('process');
+
 const LOCAL_PORT = 2053;
+const resolverArgIndex = process.argv.indexOf('--resolver');
+
+if (resolverArgIndex === -1 || resolverArgIndex + 1 >= process.argv.length) {
+  console.error('Usage: ./your_server.js --resolver <ip:port>');
+  process.exit(1);
+}
+
+const [resolverIP, resolverPort] = process.argv[resolverArgIndex + 1].split(':');
 
 const server = dgram.createSocket('udp4');
 
 server.on('message', (msg, rinfo) => {
-  const transactionID = msg.slice(0, 2);
+  const domain = extractDomainFromQuery(msg);
 
-  // Build a response
-  const flags = Buffer.from([0x81, 0x80]); // Standard query response, No error
-  const qdCount = Buffer.from([0x00, 0x01]); // 1 question
-  const anCount = Buffer.from([0x00, 0x02]); // 2 answers
-  const nsCount = Buffer.from([0x00, 0x00]); // 0 authority
-  const arCount = Buffer.from([0x00, 0x00]); // 0 additional
+  if (domain === 'facebook.com') {
+    const customResponse = buildCustomResponse(msg, '31.13.65.36');
+    server.send(customResponse, rinfo.port, rinfo.address);
+    return;
+  }
 
-  // Copy the question from the request
-  const question = msg.slice(12); // After header (first 12 bytes)
+  // Otherwise forward to actual resolver
+  const forwardSocket = dgram.createSocket('udp4');
+  forwardSocket.send(msg, 0, msg.length, parseInt(resolverPort), resolverIP);
 
-  // Construct answers
-  const answer1 = buildAnswer(question, '8.8.8.8');
-  const answer2 = buildAnswer(question, '1.1.1.1');
+  forwardSocket.on('message', (response) => {
+    server.send(response, rinfo.port, rinfo.address);
+    forwardSocket.close();
+  });
 
-  const response = Buffer.concat([
-    transactionID,
-    flags,
-    qdCount,
-    anCount,
-    nsCount,
-    arCount,
-    question,
-    answer1,
-    answer2
-  ]);
-
-  server.send(response, rinfo.port, rinfo.address);
+  forwardSocket.on('error', (err) => {
+    console.error('Forward socket error:', err);
+    forwardSocket.close();
+  });
 });
 
-function buildAnswer(question, ip) {
-  const name = Buffer.from([0xc0, 0x0c]); // pointer to domain name at offset 12
-  const type = Buffer.from([0x00, 0x01]); // Type A
-  const _class = Buffer.from([0x00, 0x01]); // IN
-  const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // TTL 60 seconds
-  const rdLength = Buffer.from([0x00, 0x04]); // 4 bytes for IPv4
-  const rdata = Buffer.from(ip.split('.').map(Number));
+function extractDomainFromQuery(msg) {
+  let domainParts = [];
+  let idx = 12; // DNS header is 12 bytes
 
-  return Buffer.concat([name, type, _class, ttl, rdLength, rdata]);
+  while (msg[idx] !== 0) {
+    const len = msg[idx];
+    idx++;
+    const part = msg.slice(idx, idx + len).toString();
+    domainParts.push(part);
+    idx += len;
+  }
+
+  return domainParts.join('.');
 }
 
+function buildCustomResponse(query, ip) {
+  const transactionID = query.slice(0, 2);
+  const flags = Buffer.from([0x81, 0x80]); // standard response, recursion available
+  const qdcount = query.slice(4, 6);
+  const ancount = Buffer.from([0x00, 0x01]); // one answer
+  const nscount = Buffer.from([0x00, 0x00]);
+  const arcount = Buffer.from([0x00, 0x00]);
+
+  const header = Buffer.concat([transactionID, flags, qdcount, ancount, nscount, arcount]);
+
+  // Extract original question
+  let questionEnd = 12;
+  while (query[questionEnd] !== 0) questionEnd++;
+  questionEnd += 5; // include null byte and QTYPE/QCLASS
+
+  const question = query.slice(12, questionEnd + 1);
+
+  // Answer section
+  const namePointer = Buffer.from([0xc0, 0x0c]); // pointer to domain name
+  const typeA = Buffer.from([0x00, 0x01]); // type A
+  const classIN = Buffer.from([0x00, 0x01]); // class IN
+  const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // TTL 60s
+  const rdlength = Buffer.from([0x00, 0x04]); // IPv4 is 4 bytes
+  const rdata = Buffer.from(ip.split('.').map(Number)); // Convert IP to bytes
+
+  const answer = Buffer.concat([namePointer, typeA, classIN, ttl, rdlength, rdata]);
+
+  return Buffer.concat([header, question, answer]);
+}
+
+server.on('error', (err) => {
+  console.error('Server error:', err);
+  server.close();
+});
+
 server.bind(LOCAL_PORT, () => {
-  console.log(`DNS server running on port ${LOCAL_PORT}`);
+  console.log(`DNS Forwarding Server running on port ${LOCAL_PORT}`);
 });
