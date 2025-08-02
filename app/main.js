@@ -136,35 +136,43 @@ const dgram = require('dgram');
 const server = dgram.createSocket('udp4');
 
 server.on('message', (msg, rinfo) => {
-  // DNS header is 12 bytes
   const id = msg.readUInt16BE(0);
   const flags = msg.readUInt16BE(2);
   const qdcount = msg.readUInt16BE(4);
-  const opcode = (flags >> 11) & 0x0F;
-  const rd = (flags >> 8) & 0x01;
 
-  // Start building the response
-  const response = Buffer.alloc(msg.length); // You can adjust this if needed
-  msg.copy(response); // Copy original request (we’ll overwrite the header)
+  const qr = 1 << 15;
+  const aa = 1 << 10; // authoritative answer
+  const rd = flags & (1 << 8); // copied from request
+  const responseFlags = qr | aa | rd;
 
-  // Build response flags
-  const qr = 1 << 15;                  // response
-  const aa = 0 << 10;                  // not authoritative
-  const tc = 0 << 9;                   // not truncated
-  const ra = 0 << 7;                   // recursion not available
-  const z = 0 << 4;                    // reserved
-  const rcode = opcode === 0 ? 0 : 4;  // 0 = no error, 4 = not implemented
-  const responseFlags = qr | (opcode << 11) | (aa) | (tc) | (rd << 8) | ra | z | rcode;
+  // Extract question section
+  let offset = 12;
+  while (msg[offset] !== 0) offset++; // skip QNAME
+  offset += 5; // null byte + QTYPE (2) + QCLASS (2)
+
+  // Copy question + header into response
+  const response = Buffer.alloc(offset + 16); // 16 bytes for answer
+  msg.copy(response, 0, 0, offset); // Copy header + question
 
   // Write header
-  response.writeUInt16BE(id, 0);           // ID
-  response.writeUInt16BE(responseFlags, 2); // FLAGS
-  response.writeUInt16BE(qdcount, 4);      // QDCOUNT (copy)
-  response.writeUInt16BE(0, 6);            // ANCOUNT
-  response.writeUInt16BE(0, 8);            // NSCOUNT
-  response.writeUInt16BE(0, 10);           // ARCOUNT
+  response.writeUInt16BE(id, 0);
+  response.writeUInt16BE(responseFlags, 2);
+  response.writeUInt16BE(1, 4); // QDCOUNT
+  response.writeUInt16BE(1, 6); // ANCOUNT
+  response.writeUInt16BE(0, 8); // NSCOUNT
+  response.writeUInt16BE(0, 10); // ARCOUNT
 
-  // Send back
+  // Write answer (name as pointer to question at 0x0c)
+  response.writeUInt16BE(0xc00c, offset);       // NAME (pointer to offset 12)
+  response.writeUInt16BE(1, offset + 2);        // TYPE (A)
+  response.writeUInt16BE(1, offset + 4);        // CLASS (IN)
+  response.writeUInt32BE(300, offset + 6);      // TTL (300 seconds)
+  response.writeUInt16BE(4, offset + 10);       // RDLENGTH
+  response[offset + 12] = 1;                    // 1.2.3.4
+  response[offset + 13] = 2;
+  response[offset + 14] = 3;
+  response[offset + 15] = 4;
+
   server.send(response, 0, response.length, rinfo.port, rinfo.address);
 });
 
