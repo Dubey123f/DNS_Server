@@ -343,26 +343,32 @@ server.on("message", (msg, rinfo) => {
   const flagsIn = msg.readUInt16BE(2);
   const opcode = (flagsIn >> 11) & 0x0F;
 
-  // Build response flags: QR=1, copy opcode, AA=0, RD copied, RCODE= opcode===0?0:4
   const qr = 1 << 15;
   const rd = flagsIn & (1 << 8);
   const rcode = opcode === 0 ? 0 : 4;
   const flagsOut = qr | (opcode << 11) | rd | rcode;
 
   const qdcount = msg.readUInt16BE(4);
-  const questions = parseQuestions(msg, qdcount);
+  let ancount = 0;
+  let answerBuffers = [];
+  let questionSection = Buffer.alloc(0);
 
-  const ancount = questions.length;
+  if (opcode === 0 && qdcount > 0) {
+    const parsed = parseQuestions(msg, qdcount);
+    questionSection = msg.slice(12, parsed.questionsEndOffset);
+    ancount = parsed.names.length;
+    answerBuffers = parsed.names.map((domain, i) =>
+      buildAnswer(domain, `192.0.2.${i + 1}`)
+    );
+  }
+
   const header = Buffer.alloc(12);
-  header.writeUInt16BE(id,  0);
+  header.writeUInt16BE(id, 0);
   header.writeUInt16BE(flagsOut, 2);
   header.writeUInt16BE(qdcount, 4);
   header.writeUInt16BE(ancount, 6);
-  header.writeUInt16BE(0, 8);
-  header.writeUInt16BE(0, 10);
-
-  const questionSection = msg.slice(12, questions.questionsEndOffset);
-  const answerBuffers = questions.names.map((domain, i) => buildAnswer(domain, `192.0.2.${i + 1}`));
+  header.writeUInt16BE(0, 8); // NSCOUNT
+  header.writeUInt16BE(0, 10); // ARCOUNT
 
   const response = Buffer.concat([header, questionSection, ...answerBuffers]);
   server.send(response, rinfo.port, rinfo.address);
@@ -371,25 +377,30 @@ server.on("message", (msg, rinfo) => {
 function parseQuestions(buffer, qdcount) {
   const names = [];
   let offset = 12;
+
   for (let i = 0; i < qdcount; i++) {
     const { name, newOffset } = parseName(buffer, offset);
     offset = newOffset;
-    offset += 4; // skip QTYPE and QCLASS
+
+    // Always read 4 bytes after name: QTYPE + QCLASS
+    offset += 4;
+
     names.push(name);
   }
+
   return { names, questionsEndOffset: offset };
 }
 
 function parseName(buf, offset) {
-  let labels = [];
+  const labels = [];
   let jumped = false;
-  let origOffset = offset;
+  let originalOffset = offset;
 
   while (true) {
     const len = buf[offset];
     if ((len & 0xc0) === 0xc0) {
       const pointer = ((len & 0x3f) << 8) | buf[offset + 1];
-      if (!jumped) origOffset = offset + 2;
+      if (!jumped) originalOffset = offset + 2;
       offset = pointer;
       jumped = true;
       continue;
@@ -402,23 +413,26 @@ function parseName(buf, offset) {
     offset += len + 1;
   }
 
-  return { name: labels.join("."), newOffset: jumped ? origOffset : offset };
+  return {
+    name: labels.join("."),
+    newOffset: jumped ? originalOffset : offset,
+  };
 }
 
 function buildAnswer(domain, ip) {
-  const name = Buffer.from([0xc0, 0x0c]);
-  const type = Buffer.alloc(2); type.writeUInt16BE(1);
-  const cls = Buffer.alloc(2); cls.writeUInt16BE(1);
+  const name = Buffer.from([0xc0, 0x0c]); // pointer to offset 12
+  const type = Buffer.alloc(2); type.writeUInt16BE(1); // A
+  const cls = Buffer.alloc(2); cls.writeUInt16BE(1); // IN
   const ttl = Buffer.alloc(4); ttl.writeUInt32BE(60);
   const rdlen = Buffer.alloc(2); rdlen.writeUInt16BE(4);
-  const rdata = Buffer.from(ip.split(".").map((x) => parseInt(x)));
+  const rdata = Buffer.from(ip.split('.').map(Number));
 
   return Buffer.concat([name, type, cls, ttl, rdlen, rdata]);
 }
 
 server.on("listening", () => {
-  const address = server.address();
-  console.log(`✅ DNS server listening ${address.address}:${address.port}`);
+  const addr = server.address();
+  console.log(`✅ DNS server listening ${addr.address}:${addr.port}`);
 });
 
 server.bind(2053);
