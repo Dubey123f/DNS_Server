@@ -209,3 +209,69 @@ function parseDomainName(buf, offset) {
 
   return { name: labels.join('.'), newOffset: offset };
 }
+const dns = require('dgram');
+const server = dns.createSocket('udp4');
+
+server.on('message', (msg, rinfo) => {
+  const transactionID = msg.slice(0, 2);
+  const flags = Buffer.from([0x81, 0x80]); // standard response
+  const qdcount = msg.readUInt16BE(4);
+  const questions = [];
+  let offset = 12;
+
+  // Read all questions
+  for (let i = 0; i < qdcount; i++) {
+    const [labels, nextOffset] = readDomainName(msg, offset);
+    offset = nextOffset;
+
+    const qtype = msg.readUInt16BE(offset);
+    const qclass = msg.readUInt16BE(offset + 2);
+    offset += 4;
+
+    questions.push({ labels, qtype, qclass });
+  }
+
+  const ancount = questions.length;
+  const header = Buffer.concat([
+    transactionID,
+    flags,
+    Buffer.from([0x00, qdcount]), // QDCOUNT
+    Buffer.from([0x00, ancount]), // ANCOUNT
+    Buffer.alloc(4), // NSCOUNT + ARCOUNT
+  ]);
+
+  const questionBuffers = questions.map(({ labels, qtype, qclass }) => {
+    const qname = Buffer.concat(labels.map(l => {
+      const b = Buffer.from(l);
+      return Buffer.concat([Buffer.from([b.length]), b]);
+    }).concat([Buffer.from([0x00])]));
+    return Buffer.concat([
+      qname,
+      Buffer.from([0x00, 0x01]), // Type A
+      Buffer.from([0x00, 0x01]), // Class IN
+    ]);
+  });
+
+  const answerBuffers = questions.map(({ labels }) => {
+    const name = Buffer.concat(labels.map(l => {
+      const b = Buffer.from(l);
+      return Buffer.concat([Buffer.from([b.length]), b]);
+    }).concat([Buffer.from([0x00])]));
+    const typeClass = Buffer.from([0x00, 0x01, 0x00, 0x01]);
+    const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // 60s
+    const rdlength = Buffer.from([0x00, 0x04]);
+    const rdata = Buffer.from([1, 2, 3, 4]); // Fake IP
+
+    return Buffer.concat([name, typeClass, ttl, rdlength, rdata]);
+  });
+
+  const response = Buffer.concat([
+    header,
+    ...questionBuffers,
+    ...answerBuffers
+  ]);
+
+  server.send(response, rinfo.port, rinfo.address);
+});
+
+server.bind(2053);
