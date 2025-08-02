@@ -140,11 +140,11 @@ server.on('message', (msg, rinfo) => {
   const flags = msg.readUInt16BE(2);
   const qdcount = msg.readUInt16BE(4);
 
-  const qr = 1 << 15; // Response
-const aa = 1 << 10; // Authoritative answer
+const qr = 1 << 15; // Response
 const rd = flags & (1 << 8); // Recursion desired
-const opcode = 1 << 11; // Instead of copying from flags
-const responseFlags = qr | opcode | aa | rd;
+const opcode = flags & 0x7800; // Copy opcode bits
+
+const responseFlags = qr | opcode | rd; // Don't set AA
 
   // Extract question section
   let offset = 12;
