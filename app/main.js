@@ -5,9 +5,9 @@ console.log("Logs from your program will appear here!");
 
 // Uncomment this block to pass the first stage
 //
-// const udpSocket = dgram.createSocket("udp4");
-// udpSocket.bind(2053, "127.0.0.1");
-//
+const udpSocket = dgram.createSocket("udp4");
+udpSocket.bind(2053, "127.0.0.1");
+
 udpSocket.on("message", (buf, rinfo) => {
   try {
     const response = Buffer.from("");
