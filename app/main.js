@@ -592,57 +592,58 @@ const records = {
   "def.longassdomainname.com": "5.6.7.8",
 };
 
-// Helper: Parse domain name from DNS question
+// Helper to parse domain name from buffer
 function parseDomainName(buffer, offset) {
   const labels = [];
+  let length = 0;
+
   while (buffer[offset] !== 0x00) {
-    const len = buffer[offset];
+    const labelLength = buffer[offset];
     offset += 1;
-    labels.push(buffer.toString("ascii", offset, offset + len));
-    offset += len;
+    length += 1;
+
+    const label = buffer.toString("ascii", offset, offset + labelLength);
+    labels.push(label);
+    offset += labelLength;
+    length += labelLength;
   }
-  return { name: labels.join("."), length: offset + 1 };
+
+  return {
+    name: labels.join("."),
+    totalLength: length + 1, // +1 for null byte
+  };
 }
 
-// Helper: Create a compressed name pointer (using offset 12 for first domain)
-function compressedNamePointer(offset) {
-  return Buffer.from([0xc0, offset]); // 0xc0 indicates compression
+// Helper to create name pointer (compressed name)
+function namePointer(offset) {
+  return Buffer.from([0xc0, offset]); // 0xc0 is the pointer marker
 }
 
 server.on("message", (msg, rinfo) => {
   const transactionId = msg.slice(0, 2);
   const flags = Buffer.from([0x81, 0x80]); // Standard response
   const qdcount = msg.readUInt16BE(4);
-  const questions = [];
+  const nscount = Buffer.from([0x00, 0x00]);
+  const arcount = Buffer.from([0x00, 0x00]);
+
   let offset = 12;
+  const questions = [];
+  const questionBuffers = [];
 
   for (let i = 0; i < qdcount; i++) {
-    const { name, length } = parseDomainName(msg, offset);
-    const qtype = msg.readUInt16BE(offset + length);
-    const qclass = msg.readUInt16BE(offset + length + 2);
+    const { name, totalLength } = parseDomainName(msg, offset);
+    const qtype = msg.readUInt16BE(offset + totalLength);
+    const qclass = msg.readUInt16BE(offset + totalLength + 2);
+
+    const questionLength = totalLength + 4;
+    const questionBuffer = msg.slice(offset, offset + questionLength);
+    questionBuffers.push(questionBuffer);
+
     questions.push({ name, qtype, qclass });
-    offset += length + 4;
+    offset += questionLength;
   }
 
   const ancount = Buffer.alloc(2);
-  ancount.writeUInt16BE(questions.length);
-  const nscount = Buffer.alloc(2);
-  const arcount = Buffer.alloc(2);
-
-  // Header
-  const header = Buffer.concat([
-    transactionId,
-    flags,
-    msg.slice(4, 6), // qdcount
-    ancount,
-    nscount,
-    arcount,
-  ]);
-
-  // Questions
-  const questionSection = msg.slice(12, offset);
-
-  // Answers
   const answers = [];
 
   for (let i = 0; i < questions.length; i++) {
@@ -651,17 +652,17 @@ server.on("message", (msg, rinfo) => {
 
     if (!ip) continue;
 
-    // Compressed name pointer (pointing to first question at offset 12)
-    const namePointer = compressedNamePointer(12);
+    // Use pointer to first question name (which starts at offset 12)
+    const namePtr = namePointer(12);
 
-    const type = Buffer.from([0x00, 0x01]); // A record
+    const type = Buffer.from([0x00, 0x01]); // A
     const cls = Buffer.from([0x00, 0x01]); // IN
-    const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // 60 seconds
+    const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // TTL 60
     const rdata = Buffer.from(ip.split(".").map(Number));
     const rdlength = Buffer.from([0x00, 0x04]);
 
     const answer = Buffer.concat([
-      namePointer,
+      namePtr,
       type,
       cls,
       ttl,
@@ -672,6 +673,18 @@ server.on("message", (msg, rinfo) => {
     answers.push(answer);
   }
 
+  ancount.writeUInt16BE(answers.length);
+
+  const header = Buffer.concat([
+    transactionId,
+    flags,
+    msg.slice(4, 6), // qdcount
+    ancount,
+    nscount,
+    arcount,
+  ]);
+
+  const questionSection = Buffer.concat(questionBuffers);
   const response = Buffer.concat([header, questionSection, ...answers]);
 
   server.send(response, rinfo.port, rinfo.address);
@@ -682,4 +695,3 @@ server.on("listening", () => {
 });
 
 server.bind(PORT, HOST);
- 
