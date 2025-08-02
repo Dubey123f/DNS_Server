@@ -441,32 +441,36 @@
 const dgram = require('dgram');
 const process = require('process');
 
-const PORT = 2053;
-const server = dgram.createSocket('udp4');
+// Port to listen on for incoming DNS queries from the tester
+const LOCAL_PORT = 2053;
 
-// Parse --resolver <ip:port> from CLI args
+// Parse --resolver <ip:port>
 const resolverArgIndex = process.argv.indexOf('--resolver');
 if (resolverArgIndex === -1 || resolverArgIndex + 1 >= process.argv.length) {
-  console.error('Usage: ./your_server --resolver <ip:port>');
+  console.error('Usage: ./your_server.js --resolver <ip:port>');
   process.exit(1);
 }
 const [resolverIP, resolverPort] = process.argv[resolverArgIndex + 1].split(':');
 
+// Create the main UDP socket
+const server = dgram.createSocket('udp4');
+
 server.on('message', (msg, rinfo) => {
   const forwardSocket = dgram.createSocket('udp4');
 
+  // Forward the incoming DNS query to the real DNS resolver
   forwardSocket.send(msg, 0, msg.length, parseInt(resolverPort), resolverIP, (err) => {
     if (err) {
-      console.error('Error forwarding to resolver:', err);
+      console.error('Error forwarding query to resolver:', err);
       forwardSocket.close();
-      return;
     }
   });
 
+  // When the resolver replies, send the exact same response back to the original client
   forwardSocket.on('message', (resolverResponse) => {
-    server.send(resolverResponse, rinfo.port, rinfo.address, (err) => {
+    server.send(resolverResponse, 0, resolverResponse.length, rinfo.port, rinfo.address, (err) => {
       if (err) {
-        console.error('Error sending response back to tester:', err);
+        console.error('Error sending response back to client:', err);
       }
       forwardSocket.close();
     });
@@ -483,6 +487,6 @@ server.on('error', (err) => {
   server.close();
 });
 
-server.bind(PORT, () => {
-  console.log(`DNS Forwarding Server running on port ${PORT}`);
+server.bind(LOCAL_PORT, () => {
+  console.log(`DNS Forwarding Server running on port ${LOCAL_PORT}`);
 });
