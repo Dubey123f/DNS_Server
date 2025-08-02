@@ -451,87 +451,70 @@ const [resolverIP, resolverPort] = process.argv[resolverArgIndex + 1].split(':')
 const server = dgram.createSocket('udp4');
 
 server.on('message', (msg, rinfo) => {
+  const originalTransactionId = msg.slice(0, 2);
   const qdcount = msg.readUInt16BE(4);
+
   if (qdcount === 1) {
-    // ✅ Forward as-is
-    forwardAndRespond([msg], rinfo);
+    forwardAndRespond(msg, rinfo);
   } else {
-    // 🧠 Split and forward each question separately
-    const transactionId = msg.slice(0, 2);
+    // Split and forward each question
     let offset = 12;
-    const questionBuffers = [];
+    const questions = [];
 
     for (let i = 0; i < qdcount; i++) {
       let end = offset;
       while (msg[end] !== 0) {
         end += msg[end] + 1;
       }
-      end += 5; // null byte + QTYPE (2 bytes) + QCLASS (2 bytes)
+      end += 5; // null byte + qtype (2) + qclass (2)
       const question = msg.slice(offset, end);
-      questionBuffers.push(question);
+      questions.push(question);
       offset = end;
     }
 
-    // Send individual queries to resolver
-    const promises = questionBuffers.map((question) => {
-      return new Promise((resolve, reject) => {
-        const query = Buffer.concat([
-          transactionId, // keep same ID for now
-          Buffer.from([0x01, 0x00]), // standard query flags
-          Buffer.from([0x00, 0x01]), // QDCOUNT = 1
-          Buffer.from([0x00, 0x00]), // ANCOUNT
-          Buffer.from([0x00, 0x00]), // NSCOUNT
-          Buffer.from([0x00, 0x00]), // ARCOUNT
-          question
-        ]);
-
-        const resolverSocket = dgram.createSocket('udp4');
-        resolverSocket.send(query, 0, query.length, parseInt(resolverPort), resolverIP, (err) => {
-          if (err) {
-            reject(err);
-          }
-        });
-
-        resolverSocket.on('message', (response) => {
-          resolverSocket.close();
-          resolve(response);
-        });
-
-        resolverSocket.on('error', (err) => {
-          resolverSocket.close();
-          reject(err);
-        });
-      });
+    // Forward each question separately
+    const queries = questions.map(question => {
+      const transactionId = cryptoRandomId(); // temporary ID
+      const header = Buffer.concat([
+        transactionId,
+        Buffer.from([0x01, 0x00]), // standard query
+        Buffer.from([0x00, 0x01]), // QDCOUNT
+        Buffer.from([0x00, 0x00]), // ANCOUNT
+        Buffer.from([0x00, 0x00]), // NSCOUNT
+        Buffer.from([0x00, 0x00])  // ARCOUNT
+      ]);
+      return Buffer.concat([header, question]);
     });
 
-    Promise.all(promises).then((responses) => {
-      // Merge answers
-      const firstResponse = responses[0];
-      const id = firstResponse.slice(0, 2);
-      const flags = firstResponse.slice(2, 4);
-      const qdcount = msg.slice(4, 6);
-      const ancount = Buffer.alloc(2);
-      ancount.writeUInt16BE(responses.length);
-
-      const header = Buffer.concat([id, flags, qdcount, ancount, Buffer.from([0x00, 0x00, 0x00, 0x00])]);
-
-      const questions = msg.slice(12, offset);
-      const allAnswers = responses.flatMap(res => {
-        const answerStart = 12 + questionBuffers[0].length;
-        return res.slice(answerStart);
+    Promise.all(queries.map(query => queryResolver(query))).then(responses => {
+      // Extract answers and build a unified response
+      const answers = responses.map((res, i) => {
+        const questionLength = questions[i].length;
+        return res.slice(12 + questionLength); // strip header+question
       });
 
-      const fullResponse = Buffer.concat([header, questions, ...allAnswers]);
-      server.send(fullResponse, rinfo.port, rinfo.address);
+      const header = Buffer.concat([
+        originalTransactionId,
+        responses[0].slice(2, 4),                   // use flags from first response
+        msg.slice(4, 6),                            // original QDCOUNT
+        toUInt16Buffer(answers.length),            // new ANCOUNT
+        Buffer.from([0x00, 0x00]),                  // NSCOUNT
+        Buffer.from([0x00, 0x00])                   // ARCOUNT
+      ]);
+
+      const allAnswers = Buffer.concat(answers);
+      const response = Buffer.concat([header, msg.slice(12, offset), allAnswers]);
+
+      server.send(response, rinfo.port, rinfo.address);
     }).catch(err => {
-      console.error('Failed to forward split queries:', err);
+      console.error('Failed to forward sub-queries:', err);
     });
   }
 });
 
-function forwardAndRespond(queries, rinfo) {
+function forwardAndRespond(query, rinfo) {
   const forwardSocket = dgram.createSocket('udp4');
-  forwardSocket.send(queries[0], 0, queries[0].length, parseInt(resolverPort), resolverIP, (err) => {
+  forwardSocket.send(query, 0, query.length, parseInt(resolverPort), resolverIP, (err) => {
     if (err) {
       console.error('Forwarding error:', err);
       forwardSocket.close();
@@ -551,6 +534,41 @@ function forwardAndRespond(queries, rinfo) {
     console.error('Forward socket error:', err);
     forwardSocket.close();
   });
+}
+
+function queryResolver(query) {
+  return new Promise((resolve, reject) => {
+    const socket = dgram.createSocket('udp4');
+    socket.send(query, 0, query.length, parseInt(resolverPort), resolverIP, (err) => {
+      if (err) {
+        socket.close();
+        return reject(err);
+      }
+    });
+
+    socket.on('message', (msg) => {
+      socket.close();
+      resolve(msg);
+    });
+
+    socket.on('error', (err) => {
+      socket.close();
+      reject(err);
+    });
+  });
+}
+
+function cryptoRandomId() {
+  return Buffer.from([
+    Math.floor(Math.random() * 256),
+    Math.floor(Math.random() * 256)
+  ]);
+}
+
+function toUInt16Buffer(val) {
+  const buf = Buffer.alloc(2);
+  buf.writeUInt16BE(val);
+  return buf;
 }
 
 server.bind(LOCAL_PORT, () => {
