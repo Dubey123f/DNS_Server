@@ -437,47 +437,51 @@
 
 // server.bind(2053);
 const dgram = require("dgram");
-const process = require("process");
+const dns = require("dns");
+const { argv } = require("process");
 
 const PORT = 2053;
 const server = dgram.createSocket("udp4");
 
-let resolverAddress = "8.8.8.8";
-let resolverPort = 53;
-
-// Parse resolver address from args
-const resolverArgIndex = process.argv.indexOf("--resolver");
-if (resolverArgIndex !== -1) {
-  const [ip, port] = process.argv[resolverArgIndex + 1].split(":");
-  resolverAddress = ip;
-  resolverPort = parseInt(port);
+if (argv.length !== 4 || argv[2] !== "--resolver") {
+  console.error("Usage: ./your_server --resolver <ip>:<port>");
+  process.exit(1);
 }
 
-server.on("message", (msg, rinfo) => {
-  // Forward query to actual DNS resolver
-  const forwardSocket = dgram.createSocket("udp4");
+const resolverAddress = argv[3];
+const [resolverIP, resolverPort] = resolverAddress.split(":");
 
-  forwardSocket.send(msg, resolverPort, resolverAddress, (err) => {
+server.on("message", (msg, rinfo) => {
+  // Forward DNS query to upstream resolver
+  const client = dgram.createSocket("udp4");
+
+  client.send(msg, 0, msg.length, parseInt(resolverPort), resolverIP, (err) => {
     if (err) {
-      console.error("Error forwarding DNS query:", err);
+      console.error("Error forwarding DNS request:", err);
+      client.close();
+      return;
     }
   });
 
-  forwardSocket.on("message", (resolverResponse) => {
-    // Send the response from the resolver back to the tester/client
-    server.send(resolverResponse, rinfo.port, rinfo.address);
-    forwardSocket.close();
+  client.on("message", (response) => {
+    // Send the response back to the original client
+    server.send(response, 0, response.length, rinfo.port, rinfo.address, (err) => {
+      if (err) {
+        console.error("Error sending DNS response:", err);
+      }
+      client.close(); // Close upstream socket
+    });
   });
 
-  forwardSocket.on("error", (err) => {
-    console.error("Forward socket error:", err);
-    forwardSocket.close();
+  client.on("error", (err) => {
+    console.error("Upstream socket error:", err);
+    client.close();
   });
 });
 
 server.on("listening", () => {
   const address = server.address();
-  console.log(`[your_program] DNS Server listening on port ${address.port}`);
+  console.log(`DNS server listening ${address.address}:${address.port}`);
 });
 
 server.bind(PORT);
