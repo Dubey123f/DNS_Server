@@ -321,12 +321,7 @@ function buildQuestion(name, type, qclass) {
 }
 
 function buildAnswer(domain, ip) {
-  const labels = domain.split(".");
-  const nameParts = labels.map((label) => {
-    const buf = Buffer.from(label, "ascii");
-    return Buffer.concat([Buffer.from([buf.length]), buf]);
-  });
-  const name = Buffer.concat([...nameParts, Buffer.from([0x00])]);
+  const name = Buffer.from([0xc0, 0x0c]); // Pointer to offset 12
 
   const type = Buffer.alloc(2);
   type.writeUInt16BE(1); // A record
