@@ -439,54 +439,53 @@
 
 
 const dgram = require('dgram');
-const process = require('process');
-
-// Port to listen on for incoming DNS queries from the tester
 const LOCAL_PORT = 2053;
 
-// Parse --resolver <ip:port>
-const resolverArgIndex = process.argv.indexOf('--resolver');
-if (resolverArgIndex === -1 || resolverArgIndex + 1 >= process.argv.length) {
-  console.error('Usage: ./your_server.js --resolver <ip:port>');
-  process.exit(1);
-}
-const [resolverIP, resolverPort] = process.argv[resolverArgIndex + 1].split(':');
-
-// Create the main UDP socket
 const server = dgram.createSocket('udp4');
 
 server.on('message', (msg, rinfo) => {
-  const forwardSocket = dgram.createSocket('udp4');
+  const transactionID = msg.slice(0, 2);
 
-  // Forward the incoming DNS query to the real DNS resolver
-  forwardSocket.send(msg, 0, msg.length, parseInt(resolverPort), resolverIP, (err) => {
-    if (err) {
-      console.error('Error forwarding query to resolver:', err);
-      forwardSocket.close();
-    }
-  });
+  // Build a response
+  const flags = Buffer.from([0x81, 0x80]); // Standard query response, No error
+  const qdCount = Buffer.from([0x00, 0x01]); // 1 question
+  const anCount = Buffer.from([0x00, 0x02]); // 2 answers
+  const nsCount = Buffer.from([0x00, 0x00]); // 0 authority
+  const arCount = Buffer.from([0x00, 0x00]); // 0 additional
 
-  // When the resolver replies, send the exact same response back to the original client
-  forwardSocket.on('message', (resolverResponse) => {
-    server.send(resolverResponse, 0, resolverResponse.length, rinfo.port, rinfo.address, (err) => {
-      if (err) {
-        console.error('Error sending response back to client:', err);
-      }
-      forwardSocket.close();
-    });
-  });
+  // Copy the question from the request
+  const question = msg.slice(12); // After header (first 12 bytes)
 
-  forwardSocket.on('error', (err) => {
-    console.error('Forward socket error:', err);
-    forwardSocket.close();
-  });
+  // Construct answers
+  const answer1 = buildAnswer(question, '8.8.8.8');
+  const answer2 = buildAnswer(question, '1.1.1.1');
+
+  const response = Buffer.concat([
+    transactionID,
+    flags,
+    qdCount,
+    anCount,
+    nsCount,
+    arCount,
+    question,
+    answer1,
+    answer2
+  ]);
+
+  server.send(response, rinfo.port, rinfo.address);
 });
 
-server.on('error', (err) => {
-  console.error('Server error:', err);
-  server.close();
-});
+function buildAnswer(question, ip) {
+  const name = Buffer.from([0xc0, 0x0c]); // pointer to domain name at offset 12
+  const type = Buffer.from([0x00, 0x01]); // Type A
+  const _class = Buffer.from([0x00, 0x01]); // IN
+  const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // TTL 60 seconds
+  const rdLength = Buffer.from([0x00, 0x04]); // 4 bytes for IPv4
+  const rdata = Buffer.from(ip.split('.').map(Number));
+
+  return Buffer.concat([name, type, _class, ttl, rdLength, rdata]);
+}
 
 server.bind(LOCAL_PORT, () => {
-  console.log(`DNS Forwarding Server running on port ${LOCAL_PORT}`);
+  console.log(`DNS server running on port ${LOCAL_PORT}`);
 });
