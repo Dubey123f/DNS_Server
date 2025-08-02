@@ -132,49 +132,80 @@
 // server.bind(PORT, HOST);
 
 
-const dgram = require('dgram');
-const server = dgram.createSocket('udp4');
+// const dgram = require('dgram');
+// const server = dgram.createSocket('udp4');
 
-server.on('message', (msg, rinfo) => {
-  const id = msg.readUInt16BE(0);
-  const flags = msg.readUInt16BE(2);
-  const qdcount = msg.readUInt16BE(4);
+// server.on('message', (msg, rinfo) => {
+//   const id = msg.readUInt16BE(0);
+//   const flags = msg.readUInt16BE(2);
+//   const qdcount = msg.readUInt16BE(4);
 
-const qr = 1 << 15; // Response
-const rd = flags & (1 << 8); // Recursion desired
-const opcode = flags & 0x7800; // Copy opcode bits
-const rcodeNotImplemented = 4; // binary: 0000 0000 0000 0100
-const responseFlags = qr | opcode | rd | rcodeNotImplemented;
+// const qr = 1 << 15; // Response
+// const rd = flags & (1 << 8); // Recursion desired
+// const opcode = flags & 0x7800; // Copy opcode bits
+// const rcodeNotImplemented = 4; // binary: 0000 0000 0000 0100
+// const responseFlags = qr | opcode | rd | rcodeNotImplemented;
 
-  // Extract question section
-  let offset = 12;
-  while (msg[offset] !== 0) offset++; // skip QNAME
-  offset += 5; // null byte + QTYPE (2) + QCLASS (2)
+//   // Extract question section
+//   let offset = 12;
+//   while (msg[offset] !== 0) offset++; // skip QNAME
+//   offset += 5; // null byte + QTYPE (2) + QCLASS (2)
 
-  // Copy question + header into response
-  const response = Buffer.alloc(offset + 16); // 16 bytes for answer
-  msg.copy(response, 0, 0, offset); // Copy header + question
+//   // Copy question + header into response
+//   const response = Buffer.alloc(offset + 16); // 16 bytes for answer
+//   msg.copy(response, 0, 0, offset); // Copy header + question
 
-  // Write header
-  response.writeUInt16BE(id, 0);
-  response.writeUInt16BE(responseFlags, 2);
-  response.writeUInt16BE(1, 4); // QDCOUNT
-  response.writeUInt16BE(1, 6); // ANCOUNT
-  response.writeUInt16BE(0, 8); // NSCOUNT
-  response.writeUInt16BE(0, 10); // ARCOUNT
+//   // Write header
+//   response.writeUInt16BE(id, 0);
+//   response.writeUInt16BE(responseFlags, 2);
+//   response.writeUInt16BE(1, 4); // QDCOUNT
+//   response.writeUInt16BE(1, 6); // ANCOUNT
+//   response.writeUInt16BE(0, 8); // NSCOUNT
+//   response.writeUInt16BE(0, 10); // ARCOUNT
 
-  // Write answer (name as pointer to question at 0x0c)
-  response.writeUInt16BE(0xc00c, offset);       // NAME (pointer to offset 12)
-  response.writeUInt16BE(1, offset + 2);        // TYPE (A)
-  response.writeUInt16BE(1, offset + 4);        // CLASS (IN)
-  response.writeUInt32BE(300, offset + 6);      // TTL (300 seconds)
-  response.writeUInt16BE(4, offset + 10);       // RDLENGTH
-  response[offset + 12] = 1;                    // 1.2.3.4
-  response[offset + 13] = 2;
-  response[offset + 14] = 3;
-  response[offset + 15] = 4;
+//   // Write answer (name as pointer to question at 0x0c)
+//   response.writeUInt16BE(0xc00c, offset);       // NAME (pointer to offset 12)
+//   response.writeUInt16BE(1, offset + 2);        // TYPE (A)
+//   response.writeUInt16BE(1, offset + 4);        // CLASS (IN)
+//   response.writeUInt32BE(300, offset + 6);      // TTL (300 seconds)
+//   response.writeUInt16BE(4, offset + 10);       // RDLENGTH
+//   response[offset + 12] = 1;                    // 1.2.3.4
+//   response[offset + 13] = 2;
+//   response[offset + 14] = 3;
+//   response[offset + 15] = 4;
 
-  server.send(response, 0, response.length, rinfo.port, rinfo.address);
-});
+//   server.send(response, 0, response.length, rinfo.port, rinfo.address);
+// });
 
-server.bind(2053);
+// server.bind(2053);
+function parseDomainName(buf, offset) {
+  let labels = [];
+  let jumped = false;
+  let originalOffset = offset;
+
+  while (true) {
+    const length = buf[offset];
+
+    // Pointer (compression)
+    if ((length & 0xC0) === 0xC0) {
+      const pointer = ((length & 0x3F) << 8) | buf[offset + 1];
+      const result = parseDomainName(buf, pointer);
+      labels = labels.concat(result.name);
+      offset += 2;
+      if (!jumped) originalOffset = offset;
+      break;
+    }
+
+    // End of label
+    if (length === 0) {
+      offset += 1;
+      break;
+    }
+
+    // Normal label
+    labels.push(buf.slice(offset + 1, offset + 1 + length).toString());
+    offset += 1 + length;
+  }
+
+  return { name: labels.join('.'), newOffset: offset };
+}
