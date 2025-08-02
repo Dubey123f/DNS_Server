@@ -143,8 +143,8 @@ server.on('message', (msg, rinfo) => {
 const qr = 1 << 15; // Response
 const rd = flags & (1 << 8); // Recursion desired
 const opcode = flags & 0x7800; // Copy opcode bits
-
-const responseFlags = qr | opcode | rd; // Don't set AA
+const rcodeNotImplemented = 4; // binary: 0000 0000 0000 0100
+const responseFlags = qr | opcode | rd | rcodeNotImplemented;
 
   // Extract question section
   let offset = 12;
