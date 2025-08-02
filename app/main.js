@@ -588,8 +588,10 @@ const HOST = "0.0.0.0";
 
 // Map of hardcoded domain responses
 const records = {
-  "abc.longassdomainname.com": "1.2.3.4",
-  "def.longassdomainname.com": "5.6.7.8",
+  "abc.longassdomainname.com": { type: "A", value: "1.2.3.4" },
+  "def.longassdomainname.com": { type: "A", value: "5.6.7.8" },
+  "example-cname.com": { type: "CNAME", value: "example.com" },
+  "example.com": { type: "A", value: "192.168.0.1" },
 };
 
 // Helper to parse domain name from buffer
@@ -614,7 +616,18 @@ function parseDomainName(buffer, offset) {
   };
 }
 
-// Helper to create name pointer (compressed name)
+// Helper to encode domain name to DNS format
+function encodeDomain(domain) {
+  const parts = domain.split(".");
+  const buffers = parts.map(part => {
+    const len = Buffer.alloc(1);
+    len.writeUInt8(part.length);
+    return Buffer.concat([len, Buffer.from(part)]);
+  });
+  return Buffer.concat([...buffers, Buffer.from([0x00])]);
+}
+
+// Helper to create name pointer
 function namePointer(offset) {
   return Buffer.from([0xc0, offset]); // 0xc0 is the pointer marker
 }
@@ -643,36 +656,52 @@ server.on("message", (msg, rinfo) => {
     offset += questionLength;
   }
 
-  const ancount = Buffer.alloc(2);
   const answers = [];
 
   for (let i = 0; i < questions.length; i++) {
-    const { name } = questions[i];
-    const ip = records[name];
+    let { name } = questions[i];
+    let record = records[name];
 
-    if (!ip) continue;
+    if (!record) continue;
 
-    // Use pointer to first question name (which starts at offset 12)
-    const namePtr = namePointer(12);
+    if (record.type === "CNAME") {
+      // Add CNAME record
+      const cnameTarget = record.value;
+      const cnameEncoded = encodeDomain(cnameTarget);
 
-    const type = Buffer.from([0x00, 0x01]); // A
-    const cls = Buffer.from([0x00, 0x01]); // IN
-    const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // TTL 60
-    const rdata = Buffer.from(ip.split(".").map(Number));
-    const rdlength = Buffer.from([0x00, 0x04]);
+      const cnameAnswer = Buffer.concat([
+        namePointer(12),             // Use pointer to original question
+        Buffer.from([0x00, 0x05]),   // Type: CNAME
+        Buffer.from([0x00, 0x01]),   // Class: IN
+        Buffer.from([0x00, 0x00, 0x00, 0x3c]), // TTL
+        Buffer.from([0x00, cnameEncoded.length]), // RDLENGTH
+        cnameEncoded
+      ]);
+      answers.push(cnameAnswer);
 
-    const answer = Buffer.concat([
-      namePtr,
-      type,
-      cls,
-      ttl,
-      rdlength,
-      rdata,
-    ]);
+      // Look up A record for CNAME target
+      record = records[cnameTarget];
+      name = cnameTarget;
+    }
 
-    answers.push(answer);
+    if (record && record.type === "A") {
+      const ip = record.value;
+      const ipBytes = Buffer.from(ip.split(".").map(Number));
+
+      const aAnswer = Buffer.concat([
+        encodeDomain(name),          // Use full domain (not pointer)
+        Buffer.from([0x00, 0x01]),   // Type: A
+        Buffer.from([0x00, 0x01]),   // Class: IN
+        Buffer.from([0x00, 0x00, 0x00, 0x3c]), // TTL
+        Buffer.from([0x00, 0x04]),   // RDLENGTH
+        ipBytes
+      ]);
+
+      answers.push(aAnswer);
+    }
   }
 
+  const ancount = Buffer.alloc(2);
   ancount.writeUInt16BE(answers.length);
 
   const header = Buffer.concat([
