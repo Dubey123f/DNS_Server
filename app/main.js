@@ -441,32 +441,47 @@ const dgram = require('dgram');
 const process = require('process');
 
 const LOCAL_PORT = 2053;
-const resolverArgIndex = process.argv.indexOf('--resolver');
+const dnsCache = new Map();
 
+const resolverArgIndex = process.argv.indexOf('--resolver');
 if (resolverArgIndex === -1 || resolverArgIndex + 1 >= process.argv.length) {
   console.error('Usage: ./your_server.js --resolver <ip:port>');
   process.exit(1);
 }
-
 const [resolverIP, resolverPort] = process.argv[resolverArgIndex + 1].split(':');
+
+function parseDomainName(buffer) {
+  let domain = '';
+  let index = 12;
+  let length = buffer[index];
+
+  while (length !== 0) {
+    domain += buffer.slice(index + 1, index + 1 + length).toString() + '.';
+    index += length + 1;
+    length = buffer[index];
+  }
+
+  return domain.slice(0, -1);
+}
 
 const server = dgram.createSocket('udp4');
 
 server.on('message', (msg, rinfo) => {
-  const domain = extractDomainFromQuery(msg);
+  const domain = parseDomainName(msg);
 
-  if (domain === 'facebook.com') {
-    const customResponse = buildCustomResponse(msg, '31.13.65.36');
-    server.send(customResponse, rinfo.port, rinfo.address);
+  if (dnsCache.has(domain)) {
+    const cached = dnsCache.get(domain);
+    const responseWithCorrectID = Buffer.concat([msg.slice(0, 2), cached.slice(2)]);
+    server.send(responseWithCorrectID, rinfo.port, rinfo.address);
     return;
   }
 
-  // Otherwise forward to actual resolver
   const forwardSocket = dgram.createSocket('udp4');
   forwardSocket.send(msg, 0, msg.length, parseInt(resolverPort), resolverIP);
 
   forwardSocket.on('message', (response) => {
-    server.send(response, rinfo.port, rinfo.address);
+    dnsCache.set(domain, response);
+    server.send(response, 0, response.length, rinfo.port, rinfo.address);
     forwardSocket.close();
   });
 
@@ -475,51 +490,6 @@ server.on('message', (msg, rinfo) => {
     forwardSocket.close();
   });
 });
-
-function extractDomainFromQuery(msg) {
-  let domainParts = [];
-  let idx = 12; // DNS header is 12 bytes
-
-  while (msg[idx] !== 0) {
-    const len = msg[idx];
-    idx++;
-    const part = msg.slice(idx, idx + len).toString();
-    domainParts.push(part);
-    idx += len;
-  }
-
-  return domainParts.join('.');
-}
-
-function buildCustomResponse(query, ip) {
-  const transactionID = query.slice(0, 2);
-  const flags = Buffer.from([0x81, 0x80]); // standard response, recursion available
-  const qdcount = query.slice(4, 6);
-  const ancount = Buffer.from([0x00, 0x01]); // one answer
-  const nscount = Buffer.from([0x00, 0x00]);
-  const arcount = Buffer.from([0x00, 0x00]);
-
-  const header = Buffer.concat([transactionID, flags, qdcount, ancount, nscount, arcount]);
-
-  // Extract original question
-  let questionEnd = 12;
-  while (query[questionEnd] !== 0) questionEnd++;
-  questionEnd += 5; // include null byte and QTYPE/QCLASS
-
-  const question = query.slice(12, questionEnd + 1);
-
-  // Answer section
-  const namePointer = Buffer.from([0xc0, 0x0c]); // pointer to domain name
-  const typeA = Buffer.from([0x00, 0x01]); // type A
-  const classIN = Buffer.from([0x00, 0x01]); // class IN
-  const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // TTL 60s
-  const rdlength = Buffer.from([0x00, 0x04]); // IPv4 is 4 bytes
-  const rdata = Buffer.from(ip.split('.').map(Number)); // Convert IP to bytes
-
-  const answer = Buffer.concat([namePointer, typeA, classIN, ttl, rdlength, rdata]);
-
-  return Buffer.concat([header, question, answer]);
-}
 
 server.on('error', (err) => {
   console.error('Server error:', err);
