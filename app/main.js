@@ -252,6 +252,7 @@
 const dgram = require("dgram");
 const server = dgram.createSocket("udp4");
 
+// Parse domain name from DNS query
 function parseDomainName(msg, offset) {
   let labels = [];
   let jumped = false;
@@ -279,40 +280,41 @@ function parseDomainName(msg, offset) {
   return { name: labels.join("."), newOffset: originalOffset };
 }
 
+// Build an A record answer
 function buildAnswer(nameOffset, ip) {
   const answer = Buffer.alloc(16);
-  answer.writeUInt16BE(0xc000 | nameOffset, 0); // Pointer to domain name
+  answer.writeUInt16BE(0xc000 | nameOffset, 0); // Name (pointer)
   answer.writeUInt16BE(1, 2); // TYPE A
   answer.writeUInt16BE(1, 4); // CLASS IN
-  answer.writeUInt32BE(60, 6); // TTL
-  answer.writeUInt16BE(4, 10); // RDLENGTH
+  answer.writeUInt32BE(60, 6); // TTL = 60 seconds
+  answer.writeUInt16BE(4, 10); // RDLENGTH = 4 bytes
   ip.split(".").forEach((octet, i) => {
     answer[12 + i] = parseInt(octet);
   });
   return answer;
 }
 
+// On receiving DNS query
 server.on("message", (msg, rinfo) => {
   const transactionID = msg.slice(0, 2);
-  const flags = 0x8180;
-  const qdcount = msg.readUInt16BE(4);
+  const flags = 0x8180; // Standard response, recursion available, no error
+  const qdcount = msg.readUInt16BE(4); // Questions count
 
   const { newOffset } = parseDomainName(msg, 12);
-
   const qname = msg.slice(12, newOffset);
   const qtype = msg.slice(newOffset, newOffset + 2);
   const qclass = msg.slice(newOffset + 2, newOffset + 4);
   const question = Buffer.concat([qname, qtype, qclass]);
 
-  const nameOffset = 12; // Pointer to start of QNAME
+  const nameOffset = 12; // QNAME starts at byte 12
   const answer1 = buildAnswer(nameOffset, "1.1.1.1");
   const answer2 = buildAnswer(nameOffset, "8.8.8.8");
 
   const header = Buffer.alloc(12);
   transactionID.copy(header, 0);
   header.writeUInt16BE(flags, 2);
-  header.writeUInt16BE(qdcount, 4);
-  header.writeUInt16BE(2, 6); // ANCOUNT = 2
+  header.writeUInt16BE(qdcount, 4); // QDCOUNT
+  header.writeUInt16BE(2, 6); // ANCOUNT
   header.writeUInt16BE(0, 8); // NSCOUNT
   header.writeUInt16BE(0, 10); // ARCOUNT
 
@@ -320,6 +322,7 @@ server.on("message", (msg, rinfo) => {
   server.send(response, rinfo.port, rinfo.address);
 });
 
+// Bind to port 2053
 server.bind(2053, () => {
   console.log("✅ DNS server running on port 2053");
 });
