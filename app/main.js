@@ -59,24 +59,22 @@ const dgram = require('dgram');
 const server = dgram.createSocket('udp4');
 
 server.on('message', (msg, rinfo) => {
-  const requestId = msg.readUInt16BE(0); // Read the ID from the request
-
-  const questionSection = msg.slice(12); // Copy question section (rest of the msg)
+  const requestId = msg.readUInt16BE(0);         // 2 bytes for ID
+  const questionSection = msg.slice(12);         // rest is the question section
 
   const response = Buffer.alloc(12 + questionSection.length); // Header + Question
 
-  // 1. Write Header
+  // Write Header
   response.writeUInt16BE(requestId, 0);    // ID
-  response.writeUInt16BE(0x8000, 2);       // Flags (QR=1)
-  response.writeUInt16BE(1, 4);            // QDCOUNT = 1
+  response.writeUInt16BE(0x8000, 2);       // Flags: QR=1, all others 0
+  response.writeUInt16BE(1, 4);            // QDCOUNT = 1 ✅
   response.writeUInt16BE(0, 6);            // ANCOUNT
   response.writeUInt16BE(0, 8);            // NSCOUNT
   response.writeUInt16BE(0, 10);           // ARCOUNT
 
-  // 2. Copy the question section from request to response
-  questionSection.copy(response, 12);
+  // Copy the question section into the response
+  questionSection.copy(response, 12);      // copy from msg to response at offset 12
 
-  // 3. Send the full response
   server.send(response, 0, response.length, rinfo.port, rinfo.address);
 });
 
