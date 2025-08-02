@@ -335,104 +335,154 @@
 // });
 
 // server.bind(2053);
-const dgram = require("dgram");
-const server = dgram.createSocket("udp4");
+// const dgram = require("dgram");
+// const server = dgram.createSocket("udp4");
 
-server.on("message", (msg, rinfo) => {
-  const id = msg.readUInt16BE(0);
-  const flagsIn = msg.readUInt16BE(2);
-  const opcode = (flagsIn >> 11) & 0x0F;
+// server.on("message", (msg, rinfo) => {
+//   const id = msg.readUInt16BE(0);
+//   const flagsIn = msg.readUInt16BE(2);
+//   const opcode = (flagsIn >> 11) & 0x0F;
 
-  const qr = 1 << 15;
-  const rd = flagsIn & (1 << 8);
-  const rcode = opcode === 0 ? 0 : 4;
-  const flagsOut = qr | (opcode << 11) | rd | rcode;
+//   const qr = 1 << 15;
+//   const rd = flagsIn & (1 << 8);
+//   const rcode = opcode === 0 ? 0 : 4;
+//   const flagsOut = qr | (opcode << 11) | rd | rcode;
 
-  const qdcount = msg.readUInt16BE(4);
-  let ancount = 0;
-  let answerBuffers = [];
-  let questionSection = Buffer.alloc(0);
+//   const qdcount = msg.readUInt16BE(4);
+//   let ancount = 0;
+//   let answerBuffers = [];
+//   let questionSection = Buffer.alloc(0);
 
-  if (opcode === 0 && qdcount > 0) {
-    const parsed = parseQuestions(msg, qdcount);
-    questionSection = msg.slice(12, parsed.questionsEndOffset);
-    ancount = parsed.names.length;
-    answerBuffers = parsed.names.map((domain, i) =>
-      buildAnswer(domain, `192.0.2.${i + 1}`)
-    );
-  }
+//   if (opcode === 0 && qdcount > 0) {
+//     const parsed = parseQuestions(msg, qdcount);
+//     questionSection = msg.slice(12, parsed.questionsEndOffset);
+//     ancount = parsed.names.length;
+//     answerBuffers = parsed.names.map((domain, i) =>
+//       buildAnswer(domain, `192.0.2.${i + 1}`)
+//     );
+//   }
 
-  const header = Buffer.alloc(12);
-  header.writeUInt16BE(id, 0);
-  header.writeUInt16BE(flagsOut, 2);
-  header.writeUInt16BE(qdcount, 4);
-  header.writeUInt16BE(ancount, 6);
-  header.writeUInt16BE(0, 8); // NSCOUNT
-  header.writeUInt16BE(0, 10); // ARCOUNT
+//   const header = Buffer.alloc(12);
+//   header.writeUInt16BE(id, 0);
+//   header.writeUInt16BE(flagsOut, 2);
+//   header.writeUInt16BE(qdcount, 4);
+//   header.writeUInt16BE(ancount, 6);
+//   header.writeUInt16BE(0, 8); // NSCOUNT
+//   header.writeUInt16BE(0, 10); // ARCOUNT
 
-  const response = Buffer.concat([header, questionSection, ...answerBuffers]);
-  server.send(response, rinfo.port, rinfo.address);
+//   const response = Buffer.concat([header, questionSection, ...answerBuffers]);
+//   server.send(response, rinfo.port, rinfo.address);
+// });
+
+// function parseQuestions(buffer, qdcount) {
+//   const names = [];
+//   let offset = 12;
+
+//   for (let i = 0; i < qdcount; i++) {
+//     const { name, newOffset } = parseName(buffer, offset);
+//     offset = newOffset;
+
+//     // Always read 4 bytes after name: QTYPE + QCLASS
+//     offset += 4;
+
+//     names.push(name);
+//   }
+
+//   return { names, questionsEndOffset: offset };
+// }
+
+// function parseName(buf, offset) {
+//   const labels = [];
+//   let jumped = false;
+//   let originalOffset = offset;
+
+//   while (true) {
+//     const len = buf[offset];
+//     if ((len & 0xc0) === 0xc0) {
+//       const pointer = ((len & 0x3f) << 8) | buf[offset + 1];
+//       if (!jumped) originalOffset = offset + 2;
+//       offset = pointer;
+//       jumped = true;
+//       continue;
+//     }
+//     if (len === 0) {
+//       offset += 1;
+//       break;
+//     }
+//     labels.push(buf.slice(offset + 1, offset + 1 + len).toString());
+//     offset += len + 1;
+//   }
+
+//   return {
+//     name: labels.join("."),
+//     newOffset: jumped ? originalOffset : offset,
+//   };
+// }
+
+// function buildAnswer(domain, ip) {
+//   const name = Buffer.from([0xc0, 0x0c]); // pointer to offset 12
+//   const type = Buffer.alloc(2); type.writeUInt16BE(1); // A
+//   const cls = Buffer.alloc(2); cls.writeUInt16BE(1); // IN
+//   const ttl = Buffer.alloc(4); ttl.writeUInt32BE(60);
+//   const rdlen = Buffer.alloc(2); rdlen.writeUInt16BE(4);
+//   const rdata = Buffer.from(ip.split('.').map(Number));
+
+//   return Buffer.concat([name, type, cls, ttl, rdlen, rdata]);
+// }
+
+// server.on("listening", () => {
+//   const addr = server.address();
+//   console.log(`✅ DNS server listening ${addr.address}:${addr.port}`);
+// });
+
+// server.bind(2053);
+
+
+const dgram = require('dgram');
+const process = require('process');
+
+const PORT = 2053;
+const server = dgram.createSocket('udp4');
+
+// Parse --resolver <ip:port> from CLI args
+const resolverArgIndex = process.argv.indexOf('--resolver');
+if (resolverArgIndex === -1 || resolverArgIndex + 1 >= process.argv.length) {
+  console.error('Usage: ./your_server --resolver <ip:port>');
+  process.exit(1);
+}
+const [resolverIP, resolverPort] = process.argv[resolverArgIndex + 1].split(':');
+
+server.on('message', (msg, rinfo) => {
+  const forwardSocket = dgram.createSocket('udp4');
+
+  forwardSocket.send(msg, 0, msg.length, parseInt(resolverPort), resolverIP, (err) => {
+    if (err) {
+      console.error('Error forwarding to resolver:', err);
+      forwardSocket.close();
+      return;
+    }
+  });
+
+  forwardSocket.on('message', (resolverResponse) => {
+    server.send(resolverResponse, rinfo.port, rinfo.address, (err) => {
+      if (err) {
+        console.error('Error sending response back to tester:', err);
+      }
+      forwardSocket.close();
+    });
+  });
+
+  forwardSocket.on('error', (err) => {
+    console.error('Forward socket error:', err);
+    forwardSocket.close();
+  });
 });
 
-function parseQuestions(buffer, qdcount) {
-  const names = [];
-  let offset = 12;
-
-  for (let i = 0; i < qdcount; i++) {
-    const { name, newOffset } = parseName(buffer, offset);
-    offset = newOffset;
-
-    // Always read 4 bytes after name: QTYPE + QCLASS
-    offset += 4;
-
-    names.push(name);
-  }
-
-  return { names, questionsEndOffset: offset };
-}
-
-function parseName(buf, offset) {
-  const labels = [];
-  let jumped = false;
-  let originalOffset = offset;
-
-  while (true) {
-    const len = buf[offset];
-    if ((len & 0xc0) === 0xc0) {
-      const pointer = ((len & 0x3f) << 8) | buf[offset + 1];
-      if (!jumped) originalOffset = offset + 2;
-      offset = pointer;
-      jumped = true;
-      continue;
-    }
-    if (len === 0) {
-      offset += 1;
-      break;
-    }
-    labels.push(buf.slice(offset + 1, offset + 1 + len).toString());
-    offset += len + 1;
-  }
-
-  return {
-    name: labels.join("."),
-    newOffset: jumped ? originalOffset : offset,
-  };
-}
-
-function buildAnswer(domain, ip) {
-  const name = Buffer.from([0xc0, 0x0c]); // pointer to offset 12
-  const type = Buffer.alloc(2); type.writeUInt16BE(1); // A
-  const cls = Buffer.alloc(2); cls.writeUInt16BE(1); // IN
-  const ttl = Buffer.alloc(4); ttl.writeUInt32BE(60);
-  const rdlen = Buffer.alloc(2); rdlen.writeUInt16BE(4);
-  const rdata = Buffer.from(ip.split('.').map(Number));
-
-  return Buffer.concat([name, type, cls, ttl, rdlen, rdata]);
-}
-
-server.on("listening", () => {
-  const addr = server.address();
-  console.log(`✅ DNS server listening ${addr.address}:${addr.port}`);
+server.on('error', (err) => {
+  console.error('Server error:', err);
+  server.close();
 });
 
-server.bind(2053);
+server.bind(PORT, () => {
+  console.log(`DNS Forwarding Server running on port ${PORT}`);
+});
