@@ -141,7 +141,7 @@ server.on('message', (msg, rinfo) => {
   const qdcount = msg.readUInt16BE(4);
 
   const qr = 1 << 15;
-  const aa = 1 << 10; // authoritative answer
+  const aa = 0; // ✅ Not authoritative
   const rd = flags & (1 << 8); // copied from request
   const responseFlags = qr | aa | rd;
 
