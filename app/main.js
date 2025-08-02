@@ -436,53 +436,43 @@
 // });
 
 // server.bind(2053);
-
 const dgram = require('dgram');
 const process = require('process');
 
 const LOCAL_PORT = 2053;
-const dnsCache = new Map();
 
+// Parse --resolver <ip:port>
 const resolverArgIndex = process.argv.indexOf('--resolver');
 if (resolverArgIndex === -1 || resolverArgIndex + 1 >= process.argv.length) {
   console.error('Usage: ./your_server.js --resolver <ip:port>');
   process.exit(1);
 }
-const [resolverIP, resolverPort] = process.argv[resolverArgIndex + 1].split(':');
+const [resolverIP, resolverPortStr] = process.argv[resolverArgIndex + 1].split(':');
+const resolverPort = parseInt(resolverPortStr, 10);
 
-function parseDomainName(buffer) {
-  let domain = '';
-  let index = 12;
-  let length = buffer[index];
-
-  while (length !== 0) {
-    domain += buffer.slice(index + 1, index + 1 + length).toString() + '.';
-    index += length + 1;
-    length = buffer[index];
-  }
-
-  return domain.slice(0, -1);
-}
-
+// Create UDP server
 const server = dgram.createSocket('udp4');
 
 server.on('message', (msg, rinfo) => {
-  const domain = parseDomainName(msg);
-
-  if (dnsCache.has(domain)) {
-    const cached = dnsCache.get(domain);
-    const responseWithCorrectID = Buffer.concat([msg.slice(0, 2), cached.slice(2)]);
-    server.send(responseWithCorrectID, rinfo.port, rinfo.address);
-    return;
-  }
-
+  // Create a UDP socket to communicate with the actual resolver
   const forwardSocket = dgram.createSocket('udp4');
-  forwardSocket.send(msg, 0, msg.length, parseInt(resolverPort), resolverIP);
 
-  forwardSocket.on('message', (response) => {
-    dnsCache.set(domain, response);
-    server.send(response, 0, response.length, rinfo.port, rinfo.address);
-    forwardSocket.close();
+  // Send the original query as-is
+  forwardSocket.send(msg, 0, msg.length, resolverPort, resolverIP, (err) => {
+    if (err) {
+      console.error('Error forwarding query:', err);
+      forwardSocket.close();
+    }
+  });
+
+  // When resolver responds, forward it to the original client
+  forwardSocket.on('message', (resolverResponse) => {
+    server.send(resolverResponse, 0, resolverResponse.length, rinfo.port, rinfo.address, (err) => {
+      if (err) {
+        console.error('Error sending response to client:', err);
+      }
+      forwardSocket.close();
+    });
   });
 
   forwardSocket.on('error', (err) => {
@@ -497,5 +487,5 @@ server.on('error', (err) => {
 });
 
 server.bind(LOCAL_PORT, () => {
-  console.log(`DNS Forwarding Server running on port ${LOCAL_PORT}`);
+  console.log(`DNS Forwarder running on port ${LOCAL_PORT}`);
 });
