@@ -240,13 +240,13 @@ const PORT = 2053;
 const server = dgram.createSocket("udp4");
 
 server.on("message", (msg, rinfo) => {
-  const transactionId = msg.slice(0, 2); // First 2 bytes are the transaction ID
+  const transactionId = msg.slice(0, 2);
 
-  const flags = Buffer.from([0x81, 0x80]); // Standard response, recursion available
-  const qdcount = Buffer.from([0x00, 0x01]); // One question
-  const ancount = Buffer.from([0x00, 0x01]); // One answer
-  const nscount = Buffer.from([0x00, 0x00]); // No authority records
-  const arcount = Buffer.from([0x00, 0x00]); // No additional records
+  const flags = Buffer.from([0x81, 0x80]); // Standard query response, No error
+  const qdcount = Buffer.from([0x00, 0x01]); // 1 question
+  const ancount = Buffer.from([0x00, 0x01]); // 1 answer
+  const nscount = Buffer.from([0x00, 0x00]);
+  const arcount = Buffer.from([0x00, 0x00]);
 
   const header = Buffer.concat([
     transactionId,
@@ -259,14 +259,13 @@ server.on("message", (msg, rinfo) => {
 
   // Extract question section
   let offset = 12;
-  const question = [];
-
+  const questionParts = [];
   while (msg[offset] !== 0x00) {
     const len = msg[offset];
-    question.push(msg.slice(offset, offset + len + 1));
+    questionParts.push(msg.slice(offset, offset + len + 1));
     offset += len + 1;
   }
-  question.push(Buffer.from([0x00]));
+  questionParts.push(Buffer.from([0x00]));
   offset++;
 
   const qtype = msg.slice(offset, offset + 2);
@@ -274,21 +273,21 @@ server.on("message", (msg, rinfo) => {
   const qclass = msg.slice(offset, offset + 2);
   offset += 2;
 
-  const questionSection = Buffer.concat([...question, qtype, qclass]);
+  const questionSection = Buffer.concat([...questionParts, qtype, qclass]);
 
-  const domainName = parseDomainName(question);
+  const domainName = parseDomainName(msg, 12);
   if (domainName !== DOMAIN) {
-    // Not the domain we handle, ignore
+    // Not the domain we handle
     return;
   }
 
-  // Answer: name (pointer to offset 12), type A, class IN, TTL, length, IP
-  const name = Buffer.from([0xc0, 0x0c]);
-  const type = Buffer.from([0x00, 0x01]);
-  const cls = Buffer.from([0x00, 0x01]);
+  // Construct answer section
+  const name = Buffer.from([0xc0, 0x0c]); // Pointer to domain name at byte 12
+  const type = Buffer.from([0x00, 0x01]); // Type A
+  const cls = Buffer.from([0x00, 0x01]); // Class IN
   const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // 60 seconds
-  const rdlength = Buffer.from([0x00, 0x04]);
-  const rdata = Buffer.from(IP_ADDRESS.split('.').map(Number));
+  const rdlength = Buffer.from([0x00, 0x04]); // 4 bytes for IPv4
+  const rdata = Buffer.from(IP_ADDRESS.split(".").map(Number));
 
   const answer = Buffer.concat([name, type, cls, ttl, rdlength, rdata]);
 
@@ -297,16 +296,21 @@ server.on("message", (msg, rinfo) => {
   server.send(response, rinfo.port, rinfo.address);
 });
 
-server.bind(PORT);
+server.bind(PORT, () => {
+  console.log(`DNS server running on port ${PORT}`);
+});
 
-function parseDomainName(parts) {
+// Proper domain name parser from raw message
+function parseDomainName(buffer, offset) {
   const labels = [];
-  let i = 0;
-  while (i < parts.length) {
-    const len = parts[i][0];
-    const label = parts[i].slice(1).toString();
+  let len = buffer[offset];
+
+  while (len !== 0) {
+    const label = buffer.slice(offset + 1, offset + 1 + len).toString();
     labels.push(label);
-    i++;
+    offset += len + 1;
+    len = buffer[offset];
   }
+
   return labels.join(".");
 }
