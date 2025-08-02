@@ -232,23 +232,21 @@
 
 
 const dgram = require("dgram");
+
+const DOMAIN = "codecrafters.io";
+const IP_ADDRESS = "8.8.8.8";
+const PORT = 2053;
+
 const server = dgram.createSocket("udp4");
 
-server.on("error", (err) => {
-  console.error(`Server error:\n${err.stack}`);
-  server.close();
-});
-
 server.on("message", (msg, rinfo) => {
-  const transactionId = msg.slice(0, 2);
-  const flags = Buffer.from([0x81, 0x80]); // standard query response, no error
-  const qdcount = msg.slice(4, 6); // number of questions
+  const transactionId = msg.slice(0, 2); // First 2 bytes are the transaction ID
 
-  const ancount = Buffer.alloc(2);
-  ancount.writeUInt16BE(1); // 1 answer
-
-  const nscount = Buffer.alloc(2); // 0
-  const arcount = Buffer.alloc(2); // 0
+  const flags = Buffer.from([0x81, 0x80]); // Standard response, recursion available
+  const qdcount = Buffer.from([0x00, 0x01]); // One question
+  const ancount = Buffer.from([0x00, 0x01]); // One answer
+  const nscount = Buffer.from([0x00, 0x00]); // No authority records
+  const arcount = Buffer.from([0x00, 0x00]); // No additional records
 
   const header = Buffer.concat([
     transactionId,
@@ -259,83 +257,56 @@ server.on("message", (msg, rinfo) => {
     arcount,
   ]);
 
-  const questions = [];
+  // Extract question section
   let offset = 12;
-  for (let i = 0; i < qdcount.readUInt16BE(0); i++) {
-    const q = parseQuestion(msg, offset);
-    questions.push(q);
-    offset = q.offset;
+  const question = [];
+
+  while (msg[offset] !== 0x00) {
+    const len = msg[offset];
+    question.push(msg.slice(offset, offset + len + 1));
+    offset += len + 1;
+  }
+  question.push(Buffer.from([0x00]));
+  offset++;
+
+  const qtype = msg.slice(offset, offset + 2);
+  offset += 2;
+  const qclass = msg.slice(offset, offset + 2);
+  offset += 2;
+
+  const questionSection = Buffer.concat([...question, qtype, qclass]);
+
+  const domainName = parseDomainName(question);
+  if (domainName !== DOMAIN) {
+    // Not the domain we handle, ignore
+    return;
   }
 
-  const questionBuffers = questions.map((q) =>
-    buildQuestion(q.name, q.type, q.class)
-  );
-  const answers = questions.map((q) =>
-    buildAnswer(q.name, "1.2.3.4") // Fixed IP response
-  );
+  // Answer: name (pointer to offset 12), type A, class IN, TTL, length, IP
+  const name = Buffer.from([0xc0, 0x0c]);
+  const type = Buffer.from([0x00, 0x01]);
+  const cls = Buffer.from([0x00, 0x01]);
+  const ttl = Buffer.from([0x00, 0x00, 0x00, 0x3c]); // 60 seconds
+  const rdlength = Buffer.from([0x00, 0x04]);
+  const rdata = Buffer.from(IP_ADDRESS.split('.').map(Number));
 
-  const response = Buffer.concat([
-    header,
-    ...questionBuffers,
-    ...answers,
-  ]);
+  const answer = Buffer.concat([name, type, cls, ttl, rdlength, rdata]);
+
+  const response = Buffer.concat([header, questionSection, answer]);
 
   server.send(response, rinfo.port, rinfo.address);
 });
 
-server.bind(2053);
+server.bind(PORT);
 
-function parseQuestion(msg, offset) {
-  let labels = [];
-  while (msg[offset] !== 0) {
-    const len = msg[offset];
-    offset++;
-    labels.push(msg.slice(offset, offset + len).toString("ascii"));
-    offset += len;
+function parseDomainName(parts) {
+  const labels = [];
+  let i = 0;
+  while (i < parts.length) {
+    const len = parts[i][0];
+    const label = parts[i].slice(1).toString();
+    labels.push(label);
+    i++;
   }
-  offset++; // skip the null byte
-
-  const name = labels.join(".");
-  const type = msg.readUInt16BE(offset);
-  offset += 2;
-  const qclass = msg.readUInt16BE(offset);
-  offset += 2;
-
-  return { name, type, class: qclass, offset };
-}
-
-function buildQuestion(name, type, qclass) {
-  const labels = name.split(".");
-  const nameBufferParts = labels.map((label) => {
-    const buf = Buffer.from(label, "ascii");
-    return Buffer.concat([Buffer.from([buf.length]), buf]);
-  });
-  const nameBuffer = Buffer.concat([...nameBufferParts, Buffer.from([0x00])]);
-
-  const typeBuf = Buffer.alloc(2);
-  typeBuf.writeUInt16BE(type);
-  const classBuf = Buffer.alloc(2);
-  classBuf.writeUInt16BE(qclass);
-
-  return Buffer.concat([nameBuffer, typeBuf, classBuf]);
-}
-
-function buildAnswer(domain, ip) {
-  const name = Buffer.from([0xc0, 0x0c]); // Pointer to offset 12
-
-  const type = Buffer.alloc(2);
-  type.writeUInt16BE(1); // A record
-
-  const cls = Buffer.alloc(2);
-  cls.writeUInt16BE(1); // IN
-
-  const ttl = Buffer.alloc(4);
-  ttl.writeUInt32BE(60); // 60 seconds
-
-  const rdlength = Buffer.alloc(2);
-  rdlength.writeUInt16BE(4); // 4 bytes for IPv4
-
-  const rdata = Buffer.from(ip.split(".").map((octet) => parseInt(octet)));
-
-  return Buffer.concat([name, type, cls, ttl, rdlength, rdata]);
+  return labels.join(".");
 }
