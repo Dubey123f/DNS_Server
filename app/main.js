@@ -335,7 +335,7 @@
 // });
 
 // server.bind(2053);
-onst dgram = require("dgram");
+const dgram = require("dgram");
 const server = dgram.createSocket("udp4");
 
 server.on("message", (msg, rinfo) => {
@@ -416,6 +416,9 @@ function buildAnswer(domain, ip) {
   return Buffer.concat([name, type, cls, ttl, rdlen, rdata]);
 }
 
-server.bind(2053, () => {
-  console.log("✅ DNS server listening on port 2053");
+server.on("listening", () => {
+  const address = server.address();
+  console.log(`✅ DNS server listening ${address.address}:${address.port}`);
 });
+
+server.bind(2053);
