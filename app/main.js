@@ -436,56 +436,87 @@
 // });
 
 // server.bind(2053);
-const dgram = require('dgram');
-const process = require('process');
+const dgram = require("dgram");
 
-const LOCAL_PORT = 2053;
+const server = dgram.createSocket("udp4");
 
-// Parse --resolver <ip:port>
-const resolverArgIndex = process.argv.indexOf('--resolver');
-if (resolverArgIndex === -1 || resolverArgIndex + 1 >= process.argv.length) {
-  console.error('Usage: ./your_server.js --resolver <ip:port>');
-  process.exit(1);
-}
-const [resolverIP, resolverPortStr] = process.argv[resolverArgIndex + 1].split(':');
-const resolverPort = parseInt(resolverPortStr, 10);
+const DNS_PORT = 2053; // or 53 if allowed
+const DOMAIN_TO_IP = {
+  "abc.longassdomainname.com": "1.2.3.4",
+  "def.longassdomainname.com": "5.6.7.8",
+};
 
-// Create UDP server
-const server = dgram.createSocket('udp4');
+server.on("message", (msg, rinfo) => {
+  const id = msg.slice(0, 2); // transaction ID
+  const flags = Buffer.from([0x81, 0x80]); // standard query response, no error
 
-server.on('message', (msg, rinfo) => {
-  // Create a UDP socket to communicate with the actual resolver
-  const forwardSocket = dgram.createSocket('udp4');
+  const qdcount = msg.readUInt16BE(4); // number of questions
+  let offset = 12;
 
-  // Send the original query as-is
-  forwardSocket.send(msg, 0, msg.length, resolverPort, resolverIP, (err) => {
-    if (err) {
-      console.error('Error forwarding query:', err);
-      forwardSocket.close();
+  const questions = [];
+
+  // Parse all questions
+  for (let i = 0; i < qdcount; i++) {
+    let name = "";
+    while (msg[offset] !== 0) {
+      const len = msg[offset];
+      name += msg.slice(offset + 1, offset + 1 + len).toString() + ".";
+      offset += len + 1;
     }
-  });
+    offset += 1; // null byte
+    const qtype = msg.readUInt16BE(offset);
+    const qclass = msg.readUInt16BE(offset + 2);
+    offset += 4;
 
-  // When resolver responds, forward it to the original client
-  forwardSocket.on('message', (resolverResponse) => {
-    server.send(resolverResponse, 0, resolverResponse.length, rinfo.port, rinfo.address, (err) => {
-      if (err) {
-        console.error('Error sending response to client:', err);
-      }
-      forwardSocket.close();
-    });
-  });
+    questions.push({ name, qtype, qclass });
+  }
 
-  forwardSocket.on('error', (err) => {
-    console.error('Forward socket error:', err);
-    forwardSocket.close();
-  });
+  // Prepare answers
+  const answers = [];
+  for (const q of questions) {
+    if (q.qtype === 1 && DOMAIN_TO_IP[q.name.slice(0, -1)]) {
+      const ip = DOMAIN_TO_IP[q.name.slice(0, -1)];
+      const parts = ip.split(".").map((x) => parseInt(x));
+
+      // Question name
+      const nameParts = q.name.split(".").filter(Boolean);
+      const nameBuf = Buffer.concat(
+        nameParts.map((part) => {
+          const len = Buffer.from([part.length]);
+          const txt = Buffer.from(part);
+          return Buffer.concat([len, txt]);
+        })
+      );
+
+      const nameEnd = Buffer.from([0x00]); // null byte to end name
+
+      const answer = Buffer.concat([
+        nameBuf,
+        nameEnd,
+        Buffer.from([0x00, 0x01]), // Type A
+        Buffer.from([0x00, 0x01]), // Class IN
+        Buffer.from([0x00, 0x00, 0x00, 0x3c]), // TTL = 60
+        Buffer.from([0x00, 0x04]), // Data length
+        Buffer.from(parts), // IP
+      ]);
+
+      answers.push(answer);
+    }
+  }
+
+  // Copy questions from original message
+  const questionSection = msg.slice(12, offset);
+
+  const ancount = Buffer.alloc(2);
+  ancount.writeUInt16BE(answers.length);
+
+  const header = Buffer.concat([id, flags, msg.slice(4, 6), ancount, msg.slice(8, 12)]);
+
+  const response = Buffer.concat([header, questionSection, ...answers]);
+
+  server.send(response, rinfo.port, rinfo.address);
 });
 
-server.on('error', (err) => {
-  console.error('Server error:', err);
-  server.close();
-});
-
-server.bind(LOCAL_PORT, () => {
-  console.log(`DNS Forwarder running on port ${LOCAL_PORT}`);
+server.bind(DNS_PORT, () => {
+  console.log("DNS Server listening on port " + DNS_PORT);
 });
