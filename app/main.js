@@ -437,77 +437,122 @@
 
 // server.bind(2053);
 const dgram = require('dgram');
+const process = require('process');
+
+const LOCAL_PORT = 2053;
+
+const resolverArgIndex = process.argv.indexOf('--resolver');
+if (resolverArgIndex === -1 || resolverArgIndex + 1 >= process.argv.length) {
+  console.error('Usage: ./your_server.js --resolver <ip:port>');
+  process.exit(1);
+}
+const [resolverIP, resolverPort] = process.argv[resolverArgIndex + 1].split(':');
+
 const server = dgram.createSocket('udp4');
 
-// Hardcoded IPs for the test domains
-const A_RECORDS = {
-  "abc.longassdomainname.com": "1.2.3.4",
-  "def.longassdomainname.com": "5.6.7.8"
-};
-
 server.on('message', (msg, rinfo) => {
-  const transactionId = msg.slice(0, 2);
-  const flags = Buffer.from([0x81, 0x80]); // Standard response flags
   const qdcount = msg.readUInt16BE(4);
+  if (qdcount === 1) {
+    // ✅ Forward as-is
+    forwardAndRespond([msg], rinfo);
+  } else {
+    // 🧠 Split and forward each question separately
+    const transactionId = msg.slice(0, 2);
+    let offset = 12;
+    const questionBuffers = [];
 
-  let offset = 12;
-  const questions = [];
-
-  // Parse all questions
-  for (let i = 0; i < qdcount; i++) {
-    let name = "";
-    while (msg[offset] !== 0) {
-      const len = msg[offset];
-      offset += 1;
-      name += msg.slice(offset, offset + len).toString() + ".";
-      offset += len;
+    for (let i = 0; i < qdcount; i++) {
+      let end = offset;
+      while (msg[end] !== 0) {
+        end += msg[end] + 1;
+      }
+      end += 5; // null byte + QTYPE (2 bytes) + QCLASS (2 bytes)
+      const question = msg.slice(offset, end);
+      questionBuffers.push(question);
+      offset = end;
     }
-    offset += 1; // Null byte
-    const qtype = msg.readUInt16BE(offset); offset += 2;
-    const qclass = msg.readUInt16BE(offset); offset += 2;
 
-    questions.push({ name, qtype, qclass });
+    // Send individual queries to resolver
+    const promises = questionBuffers.map((question) => {
+      return new Promise((resolve, reject) => {
+        const query = Buffer.concat([
+          transactionId, // keep same ID for now
+          Buffer.from([0x01, 0x00]), // standard query flags
+          Buffer.from([0x00, 0x01]), // QDCOUNT = 1
+          Buffer.from([0x00, 0x00]), // ANCOUNT
+          Buffer.from([0x00, 0x00]), // NSCOUNT
+          Buffer.from([0x00, 0x00]), // ARCOUNT
+          question
+        ]);
+
+        const resolverSocket = dgram.createSocket('udp4');
+        resolverSocket.send(query, 0, query.length, parseInt(resolverPort), resolverIP, (err) => {
+          if (err) {
+            reject(err);
+          }
+        });
+
+        resolverSocket.on('message', (response) => {
+          resolverSocket.close();
+          resolve(response);
+        });
+
+        resolverSocket.on('error', (err) => {
+          resolverSocket.close();
+          reject(err);
+        });
+      });
+    });
+
+    Promise.all(promises).then((responses) => {
+      // Merge answers
+      const firstResponse = responses[0];
+      const id = firstResponse.slice(0, 2);
+      const flags = firstResponse.slice(2, 4);
+      const qdcount = msg.slice(4, 6);
+      const ancount = Buffer.alloc(2);
+      ancount.writeUInt16BE(responses.length);
+
+      const header = Buffer.concat([id, flags, qdcount, ancount, Buffer.from([0x00, 0x00, 0x00, 0x00])]);
+
+      const questions = msg.slice(12, offset);
+      const allAnswers = responses.flatMap(res => {
+        const answerStart = 12 + questionBuffers[0].length;
+        return res.slice(answerStart);
+      });
+
+      const fullResponse = Buffer.concat([header, questions, ...allAnswers]);
+      server.send(fullResponse, rinfo.port, rinfo.address);
+    }).catch(err => {
+      console.error('Failed to forward split queries:', err);
+    });
   }
-
-  const ancount = Buffer.alloc(2);
-  const answers = [];
-
-  questions.forEach(q => {
-    const ip = A_RECORDS[q.name];
-    if (!ip) return;
-
-    const parts = q.name.split('.').filter(Boolean);
-    const nameBuffer = Buffer.concat(parts.map(part => {
-      const buf = Buffer.alloc(part.length + 1);
-      buf.writeUInt8(part.length, 0);
-      buf.write(part, 1);
-      return buf;
-    }).concat([Buffer.from([0x00])]));
-
-    const answer = Buffer.concat([
-      nameBuffer,                  // Name
-      Buffer.from([0x00, 0x01]),   // Type A
-      Buffer.from([0x00, 0x01]),   // Class IN
-      Buffer.from([0x00, 0x00, 0x00, 0x3c]), // TTL = 60
-      Buffer.from([0x00, 0x04]),   // Data length
-      Buffer.from(ip.split('.').map(octet => parseInt(octet))) // IP Address
-    ]);
-
-    answers.push(answer);
-  });
-
-  ancount.writeUInt16BE(answers.length, 0);
-
-  const nscount = Buffer.from([0x00, 0x00]);
-  const arcount = Buffer.from([0x00, 0x00]);
-
-  const header = Buffer.concat([transactionId, flags, msg.slice(4, 6), ancount, nscount, arcount]);
-
-  const response = Buffer.concat([header, msg.slice(12, offset), ...answers]);
-
-  server.send(response, rinfo.port, rinfo.address);
 });
 
-server.bind(2053, () => {
-  console.log("DNS server listening 0.0.0.0:2053");
+function forwardAndRespond(queries, rinfo) {
+  const forwardSocket = dgram.createSocket('udp4');
+  forwardSocket.send(queries[0], 0, queries[0].length, parseInt(resolverPort), resolverIP, (err) => {
+    if (err) {
+      console.error('Forwarding error:', err);
+      forwardSocket.close();
+    }
+  });
+
+  forwardSocket.on('message', (resolverResponse) => {
+    server.send(resolverResponse, 0, resolverResponse.length, rinfo.port, rinfo.address, (err) => {
+      if (err) {
+        console.error('Send error:', err);
+      }
+      forwardSocket.close();
+    });
+  });
+
+  forwardSocket.on('error', (err) => {
+    console.error('Forward socket error:', err);
+    forwardSocket.close();
+  });
+}
+
+server.bind(LOCAL_PORT, () => {
+  console.log(`DNS forwarding server listening on port ${LOCAL_PORT}`);
 });
